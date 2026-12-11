@@ -3360,6 +3360,7 @@ async fn ensure_background_runtime(
                 .filter(|model| !model.is_empty())
         })
         .unwrap_or_else(|| settings.default_model.clone());
+    let model = known_model_or_default(settings, model);
     let model_path = match model_store::whole_model_path(settings, &model) {
         Some(path) => path.display().to_string(),
         // without the whole file the node fetches the vocabulary and the stage of its own layers
@@ -3367,6 +3368,27 @@ async fn ensure_background_runtime(
         None => model_path_for_runtime(settings, &model)?,
     };
     spawn_background_node(settings, &model_path, join).await
+}
+
+/// A model this bitty can still serve, or the first model of its registry. A node whose saved
+/// model left the registry (Qwen3.5 on 2026-12-11) would otherwise fail to start every minute
+/// and never reach the leader, which tells it the model of the network.
+fn known_model_or_default(settings: &BittySettings, model: String) -> String {
+    let known = model_store::whole_model_path(settings, &model).is_some()
+        || model_store::has_stage_source(settings, &model);
+    if known {
+        return model;
+    }
+    match model_store::registry_models().into_iter().next() {
+        Some(spec) => {
+            eprintln!(
+                "bitty: {model} is no longer known; starting with {} until the leader says otherwise",
+                spec.name
+            );
+            spec.name
+        }
+        None => model,
+    }
 }
 
 async fn spawn_background_node(
