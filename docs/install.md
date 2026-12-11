@@ -334,13 +334,14 @@ the machine is short of memory; a high load with no reads means something else
 uses its processor.
 
 `files`: the node sends every file of its model store with its size, and its
-free disk, to the same `node-bitty-1234abcd.log`.
+free disk, to `node-bitty-1234abcd-files.log`.
 
 `clean`: the node removes the stage files it does not use: the stages of any
 other model, and of its model every stage but the one its engine runs on, the
 vocabulary and a download still going on. Whole model files stay. A node that
 has no layers yet keeps the stages of its model, since the leader may be about
-to give it some of them. It answers with what went.
+to give it some of them. It answers with what went, in
+`node-bitty-1234abcd-clean.log`.
 
 `restart`: a node that runs in the background ends, and its updater starts it
 again within a minute. A node somebody started in a terminal stays.

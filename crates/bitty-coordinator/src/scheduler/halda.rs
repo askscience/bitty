@@ -359,6 +359,16 @@ impl Halda {
                     "the disk of node {node_id} no longer holds its layers"
                 )));
             }
+            // the rule the node itself applies before it loads: when it refused its layers for
+            // memory it said what it has free, and a plan it cannot load is not kept
+            let needed = weights
+                + assignment_state_bytes(*start, *end, layers)
+                + self.config.stage_overhead_bytes;
+            if needed > available_memory_bytes(node, self.config.memory_reserve_fraction) {
+                return Err(HaldaError::InvalidAssignment(format!(
+                    "the memory of node {node_id} no longer holds its layers"
+                )));
+            }
             placed.push((node, *start, *end, *quantization));
         }
         placed.sort_by_key(|(_, start, _, _)| *start);
@@ -878,6 +888,14 @@ mod tests {
         assert!(halda.keep(&ranges, &again[1..], &layers).is_err());
         let squeezed = vec![cpu_node(0, 32, 24), cpu_node(1, 16, 1)];
         assert!(halda.keep(&ranges, &squeezed, &layers).is_err());
+
+        // the node refused its layers and said it has little free now: its registration
+        // still allows them, but the memory it reported does not
+        let mut refused = cpu_node(1, 16, 12);
+        refused.available_ram_mb = 1024;
+        let after_refusal = vec![cpu_node(0, 32, 24), refused];
+        let err = halda.keep(&ranges, &after_refusal, &layers).unwrap_err();
+        assert!(err.to_string().contains("memory"), "{err}");
     }
 
     #[test]

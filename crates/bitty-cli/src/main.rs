@@ -1470,7 +1470,7 @@ static CURRENT_STAGE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(
 fn node_files_report(config: &NodeConfig) -> String {
     let settings = BittySettings::load(bitty_data_dir(config.data_dir.as_deref()));
     let report = format!(
-        "node {} build {}\n{}",
+        "files of node {} build {}\n{}",
         config.node_id,
         bitty_version(),
         model_store::files_report(&settings)
@@ -1491,7 +1491,7 @@ fn node_clean(config: &NodeConfig) -> String {
         cleaned.lines().next().unwrap_or("")
     );
     clip_report(format!(
-        "node {} build {}\n{}",
+        "clean of node {} build {}\n{}",
         config.node_id,
         bitty_version(),
         cleaned
@@ -2558,7 +2558,7 @@ fn run_ask(config: AskConfig) -> Result<(), Box<dyn std::error::Error>> {
             },
             data_dir
                 .join("logs")
-                .join(format!("node-{}.log", config.node))
+                .join(format!("node-{}-{}.log", config.node, config.order))
                 .display()
         ),
         "update" => println!(

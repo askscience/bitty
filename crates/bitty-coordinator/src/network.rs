@@ -106,6 +106,19 @@ fn rate_key<T>(request: &Request<T>) -> String {
         .unwrap_or_else(|| "local".into())
 }
 
+/// Where the leader keeps a report of a node, and what it is. The answers to `files` and
+/// `clean` start with their name and get a file of their own, so the logs the leader asks for
+/// by itself do not write over them.
+pub fn report_file(dir: &Path, node: &str, report: &str) -> (&'static str, PathBuf) {
+    let node = file_safe(node);
+    for kind in ["files", "clean"] {
+        if report.starts_with(&format!("{kind} of node ")) {
+            return (kind, dir.join(format!("node-{node}-{kind}.log")));
+        }
+    }
+    ("logs", dir.join(format!("node-{node}.log")))
+}
+
 /// How often the count of refused requests of one caller is logged.
 const REFUSED_LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -399,11 +412,15 @@ impl NetworkCoordinator {
         let Some(dir) = &self.reports_dir else {
             return;
         };
-        let file = dir.join(format!("node-{}.log", file_safe(&heartbeat.node_id.0)));
+        let (kind, file) = report_file(dir, &heartbeat.node_id.0, &heartbeat.report);
         let written = std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(&file, heartbeat.report.as_bytes()));
         match written {
-            Ok(()) => println!("{} sent its logs: {}", heartbeat.node_id.0, file.display()),
+            Ok(()) => println!(
+                "{} sent its {kind}: {}",
+                heartbeat.node_id.0,
+                file.display()
+            ),
             Err(err) => eprintln!(
                 "bitty-coordinator: the logs of {} were not written to {}: {err}",
                 heartbeat.node_id.0,
@@ -2054,7 +2071,25 @@ impl CoordinatorService for NetworkCoordinator {
 
 #[cfg(test)]
 mod update_tests {
-    use super::runs_another_build;
+    use super::{report_file, runs_another_build};
+    use std::path::Path;
+
+    #[test]
+    fn files_and_clean_reports_get_their_own_file() {
+        let dir = Path::new("/logs");
+        assert_eq!(
+            report_file(dir, "bitty-1", "files of node bitty-1 build x\n"),
+            ("files", dir.join("node-bitty-1-files.log"))
+        );
+        assert_eq!(
+            report_file(dir, "bitty-1", "clean of node bitty-1 build x\n"),
+            ("clean", dir.join("node-bitty-1-clean.log"))
+        );
+        assert_eq!(
+            report_file(dir, "bitty-1", "node bitty-1 build x\n"),
+            ("logs", dir.join("node-bitty-1.log"))
+        );
+    }
 
     #[test]
     fn only_a_released_build_that_differs_is_told_to_update() {
