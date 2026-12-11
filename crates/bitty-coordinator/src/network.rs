@@ -16,7 +16,7 @@ use bitty_protocol::pb::coordinator_service_server::{
 use bitty_protocol::pb::{
     ActivationTensor as ProtoActivationTensor, ChainStep, ClusterStatusRequest,
     ClusterStatusResponse, GenerateRequest as ProtoGenerateRequest, HeartbeatRequest,
-    HeartbeatResponse, LoadShardRequest, RegisterWorkerRequest, RegisterWorkerResponse,
+    HeartbeatResponse, LoadShardRequest, NodeState, RegisterWorkerRequest, RegisterWorkerResponse,
     ShardManifest as ProtoShardManifest, TokenOutput as ProtoTokenOutput,
 };
 use bitty_protocol::security::BITTY_TOKEN_HEADER;
@@ -86,10 +86,31 @@ pub struct NetworkCoordinator {
     orders_file: Option<PathBuf>,
     /// Where the reports of the nodes are written, one file for each node.
     reports_dir: Option<PathBuf>,
+    /// Callers the rate limit refuses, with the start of the minute and the count in it.
+    refused: Arc<std::sync::Mutex<HashMap<String, (Instant, u64)>>>,
 }
 
+/// Who made a request, set by the transport that took it. Requests that come over iroh have
+/// no address, and without this every node would share one key of the rate limit.
+#[derive(Clone, Debug)]
+pub struct PeerKey(pub String);
+
+/// The key a request counts under in the rate limit: the iroh peer, else the address.
+fn rate_key<T>(request: &Request<T>) -> String {
+    if let Some(PeerKey(peer)) = request.extensions().get::<PeerKey>() {
+        return format!("iroh {peer}");
+    }
+    request
+        .remote_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "local".into())
+}
+
+/// How often the count of refused requests of one caller is logged.
+const REFUSED_LOG_EVERY: Duration = Duration::from_secs(60);
+
 /// The orders a node understands.
-pub const NODE_ORDERS: [&str; 3] = ["logs", "restart", "update"];
+pub const NODE_ORDERS: [&str; 5] = ["logs", "files", "clean", "restart", "update"];
 
 /// The build of this program, when it is a released one.
 const OWN_BUILD: Option<&str> = option_env!("BITTY_GIT_SHA");
@@ -325,6 +346,7 @@ impl NetworkCoordinator {
             update_asked: Arc::default(),
             orders_file: None,
             reports_dir: None,
+            refused: Arc::default(),
         }
     }
 
@@ -821,6 +843,9 @@ impl NetworkCoordinator {
                 heartbeat.node_id.clone(),
                 (heartbeat.holdings.clone(), Instant::now()),
             );
+        } else if let Some((last, _)) = seen.get_mut(&heartbeat.node_id) {
+            // logged now and then, but `bitty cluster nodes` shows what holds now
+            last.clone_from(&heartbeat.holdings);
         }
     }
 
@@ -828,17 +853,39 @@ impl NetworkCoordinator {
         self.topology_epoch.lock().await.clone()
     }
 
+    /// Logs who is being refused: once when it starts, then the count every minute.
+    fn note_refused(&self, key: &str) {
+        let mut refused = self.refused.lock().unwrap_or_else(|err| err.into_inner());
+        let (since, count) = refused
+            .entry(key.to_string())
+            .or_insert_with(|| (Instant::now(), 0));
+        *count += 1;
+        if *count == 1 {
+            println!("rate limit: refusing requests from {key}");
+        } else if since.elapsed() >= REFUSED_LOG_EVERY {
+            println!(
+                "rate limit: refused {count} requests from {key} in the last {}s",
+                since.elapsed().as_secs()
+            );
+            *since = Instant::now();
+            *count = 0;
+        }
+    }
+
     fn authorize_status<T>(&self, request: &Request<T>) -> Option<Status> {
-        let key = request
-            .remote_addr()
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_else(|| "local".into());
+        let key = rate_key(request);
         if self.rate_limiter.check_key(&key).is_err() {
+            self.note_refused(&key);
             return Some(Status::resource_exhausted(
                 "coordinator rate limit exceeded",
             ));
         }
+        self.authorize_token(request)
+    }
 
+    /// The token alone, for the heartbeats and registrations of the nodes: they come at a
+    /// pace the nodes set themselves, and refusing them takes the whole network down.
+    fn authorize_token<T>(&self, request: &Request<T>) -> Option<Status> {
         let token = request
             .metadata()
             .get(BITTY_TOKEN_HEADER)
@@ -1793,7 +1840,7 @@ impl CoordinatorService for NetworkCoordinator {
         &self,
         request: Request<RegisterWorkerRequest>,
     ) -> Result<Response<RegisterWorkerResponse>, Status> {
-        if let Some(status) = self.authorize_status(&request) {
+        if let Some(status) = self.authorize_token(&request) {
             return Err(status);
         }
         let register = request.into_inner();
@@ -1881,7 +1928,7 @@ impl CoordinatorService for NetworkCoordinator {
         &self,
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
-        if let Some(status) = self.authorize_status(&request) {
+        if let Some(status) = self.authorize_token(&request) {
             return Err(status);
         }
         let heartbeat = Heartbeat::from(request.into_inner());
@@ -1963,7 +2010,29 @@ impl CoordinatorService for NetworkCoordinator {
             return Err(status);
         }
         let assignments = self.current_assignments().await?;
-        let profiles = self.registry.lock().await.profiles();
+        let (profiles, liveness) = {
+            let registry = self.registry.lock().await;
+            (registry.profiles(), registry.liveness())
+        };
+        let holdings = self.holdings.lock().await.clone();
+        let mut nodes = liveness
+            .into_iter()
+            .map(|(node_id, heartbeat_age_secs, health)| NodeState {
+                holdings: holdings
+                    .get(&node_id)
+                    .map(|(holds, _)| holds.clone())
+                    .unwrap_or_default(),
+                node_id: node_id.0,
+                heartbeat_age_secs,
+                health: match health {
+                    crate::registry::NodeHealth::Healthy => "healthy",
+                    crate::registry::NodeHealth::Degraded => "degraded",
+                    crate::registry::NodeHealth::MissingHeartbeat => "missing heartbeat",
+                }
+                .into(),
+            })
+            .collect::<Vec<_>>();
+        nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         let active_workers = profiles.len() as u32;
         let model_path = self
             .model_path
@@ -1978,6 +2047,7 @@ impl CoordinatorService for NetworkCoordinator {
             model_ready: !model_path.is_empty(),
             model_path,
             profiles: profiles.iter().map(Into::into).collect(),
+            nodes,
         }))
     }
 }

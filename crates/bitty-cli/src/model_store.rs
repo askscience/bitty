@@ -788,6 +788,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_keeps_the_stage_in_use_and_the_vocabulary() {
+        let dir = std::env::temp_dir().join(format!("bitty-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = BittySettings::defaults(dir.clone());
+        settings.models_dir = dir.clone();
+        let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
+        let in_use = stage_path(&settings, &model, 20, 30);
+        let old = stage_path(&settings, &model, 10, 34);
+        let vocabulary = stage_path(&settings, &model, 0, 0);
+        let other_model = dir.join("another/latest/stages/x.layers-0-5.gguf");
+        let whole = model.model_dir(&settings).join(&model.filename);
+        for path in [&in_use, &old, &vocabulary, &other_model, &whole] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        // no layers loaded yet: only other models lose their stages
+        clean_stages(&settings, "qwen3.5-35b-a3b", None);
+        assert!(old.exists() && in_use.exists() && !other_model.exists());
+
+        let report = clean_stages(&settings, "qwen3.5-35b-a3b", Some(&in_use));
+        assert!(report.starts_with("removed 1 stage files"), "{report}");
+        assert!(!old.exists());
+        assert!(in_use.exists() && vocabulary.exists() && whole.exists());
+        assert!(files_report(&settings).contains("3 files"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn registry_contains_qwen() {
         let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
         assert_eq!(model.filename, "Qwen3.5-35B-A3B-Q4_K_M.gguf");
@@ -826,5 +855,124 @@ mod tests {
         let q4_dest = stage_path(&settings, &model, 20, 30);
         assert_eq!(wider_stage(&settings, &model, 20, 30, &q4_dest), Some(wide));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Every file in the model store of this machine with its size, and the free disk: what a
+/// node tells the leader when it is asked for its files.
+pub fn files_report(settings: &BittySettings) -> String {
+    let mut files = Vec::new();
+    collect_files(&settings.models_dir, &mut files);
+    files.sort();
+    let mut report = format!("models {}\n", settings.models_dir.display());
+    match bitty_model::usable_disk_bytes(&settings.models_dir) {
+        Some(free) => report.push_str(&format!("free disk {} MiB\n", free / MIB)),
+        None => report.push_str("free disk unknown\n"),
+    }
+    let total: u64 = files.iter().map(|(_, len)| len).sum();
+    report.push_str(&format!("{} files, {} MiB\n", files.len(), total / MIB));
+    for (path, len) in files {
+        let shown = path
+            .strip_prefix(&settings.models_dir)
+            .unwrap_or(&path)
+            .display();
+        report.push_str(&format!("{:>8} MiB  {shown}\n", len / MIB));
+    }
+    report
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn collect_files(dir: &Path, files: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => collect_files(&path, files),
+            Ok(meta) => files.push((path, meta.len())),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Removes the stage files this node does not use: every stage of another model, and of
+/// `model` every stage but `keep` (the one its engine runs on), its vocabulary and a download
+/// still going on. Whole model files stay. Without `keep` the stages of `model` stay too:
+/// the node has no layers yet, and the leader may be about to give it some of them.
+pub fn clean_stages(settings: &BittySettings, model: &str, keep: Option<&Path>) -> String {
+    let own = stage_spec(settings, model)
+        .ok()
+        .map(|(spec, _)| (spec.model_dir(settings).join("stages"), spec));
+    let mut stage_dirs = Vec::new();
+    find_stage_dirs(&settings.models_dir, &mut stage_dirs);
+    let mut removed = Vec::new();
+    let mut kept = 0usize;
+    for dir in stage_dirs {
+        let is_own = own.as_ref().is_some_and(|(own_dir, _)| *own_dir == dir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            if is_own {
+                let (_, spec) = own.as_ref().expect("own stage dir");
+                let vocabulary = stage_path(settings, spec, 0, 0);
+                let fresh_partial = path.extension().is_some_and(|ext| ext == "partial")
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age < STALE_PARTIAL);
+                let in_use =
+                    keep.is_none_or(|keep| path == keep || path.with_extension("") == keep);
+                if path == vocabulary || fresh_partial || in_use {
+                    kept += 1;
+                    continue;
+                }
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed.push((path, meta.len()));
+            }
+        }
+        if !is_own {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+    let freed: u64 = removed.iter().map(|(_, len)| len).sum();
+    let mut report = format!(
+        "removed {} stage files, {} MiB; kept {kept}\n",
+        removed.len(),
+        freed / MIB
+    );
+    if keep.is_none() {
+        report.push_str("no layers loaded yet: the stages of the model in use were left alone\n");
+    }
+    for (path, len) in removed {
+        report.push_str(&format!("{:>8} MiB  {}\n", len / MIB, path.display()));
+    }
+    report
+}
+
+fn find_stage_dirs(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.metadata().is_ok_and(|meta| meta.is_dir()) {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == "stages") {
+                found.push(path);
+            } else {
+                find_stage_dirs(&path, found);
+            }
+        }
     }
 }

@@ -289,15 +289,36 @@ bitty: relay https://euc1-1.relay.n0.iroh-canary.iroh.link./, 34 ms away
 `BITTY_RELAY=default` in `~/.bitty/env` leaves the choice to iroh, which has
 been seen to pick a relay on the other side of the ocean.
 
+## The leader's rate limit
+
+The leader answers each caller at most 100 requests a second. Over iroh a
+caller is the node's key, over TCP its address. The heartbeats and
+registrations of the nodes do not count: they come at a pace the nodes set,
+and refusing them would cut the whole network off. When the limit refuses a
+caller, the leader's log says who (`rate limit: refusing requests from iroh
+1d0da13c2f`) and, every minute while it lasts, how many were refused. A node
+whose heartbeat fails waits 2, 4, 8 and up to 30 seconds more before the next.
+
+Until 2026-12-11 every request that came over iroh counted under the one key
+`local`, so one node asking too often locked out every node and every command
+on the leader.
+
 ## Reading and restarting a far machine from the leader
 
 On the leader:
 
 ```
 bitty ask bitty-1234abcd logs
+bitty ask bitty-1234abcd files
+bitty ask bitty-1234abcd clean
 bitty ask bitty-1234abcd restart
 bitty ask bitty-1234abcd update
 ```
+
+`bitty cluster nodes` shows, under the layers, every node the leader knows: its
+build, system, free and total memory, video memory, disk free for layers, the
+time to the leader, how long ago its last heartbeat came and whether it is
+healthy, then what it holds of the model.
 
 `logs`: with its next heartbeat the node sends its build, the last lines of its
 own log and of the log of its updater, each kind of line once and without the
@@ -311,6 +332,15 @@ pages that waited for the disk, the MiB read from it, the pages back from swap,
 the load and the memory still available. Layers read back from the disk mean
 the machine is short of memory; a high load with no reads means something else
 uses its processor.
+
+`files`: the node sends every file of its model store with its size, and its
+free disk, to the same `node-bitty-1234abcd.log`.
+
+`clean`: the node removes the stage files it does not use: the stages of any
+other model, and of its model every stage but the one its engine runs on, the
+vocabulary and a download still going on. Whole model files stay. A node that
+has no layers yet keeps the stages of its model, since the leader may be about
+to give it some of them. It answers with what went.
 
 `restart`: a node that runs in the background ends, and its updater starts it
 again within a minute. A node somebody started in a terminal stays.

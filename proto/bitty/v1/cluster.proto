@@ -212,6 +212,18 @@ message ClusterStatusResponse {
   string model_path = 5;
   bool model_ready = 6;
   repeated HardwareProfile profiles = 7;
+  // What the leader knows of every registered node now.
+  repeated NodeState nodes = 8;
+}
+
+message NodeState {
+  string node_id = 1;
+  // Seconds since the last heartbeat of the node.
+  uint64 heartbeat_age_secs = 2;
+  // What the node holds of the model, in words ("holds 20..30", "holds the whole model").
+  string holdings = 3;
+  // healthy, degraded or missing heartbeat.
+  string health = 4;
 }
 
 message SampleTokenRequest {

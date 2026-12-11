@@ -245,6 +245,11 @@ bitty logs --path
 bitty logs --clear
 ```
 
+Every line starts with its time in UTC, `[2026-12-11 11:42:23]`, the same on
+every machine of a network. A node running in the background writes through
+`bitty node-log`, a small process that puts the time on what the node prints
+and rotates the log.
+
 Logs rotate automatically when `bitty.log` grows past roughly 1 MB. Bitty keeps
 up to three rotated files: `bitty.log.1`, `bitty.log.2`, and `bitty.log.3`.
 
@@ -300,7 +305,8 @@ full invite or a saved name, saves it, and starts a background worker node.
 clusters` lists saved local names.
 
 `cluster status` prints leader, topology, worker count, model readiness, and
-layer assignments. `cluster nodes` focuses on node/layer placement. `cluster
+layer assignments. `cluster nodes` shows the layer placement and, for every node, its build,
+memory, disk, time to the leader, last heartbeat and what it holds. `cluster
 check` exits with an error when the cluster is not ready. Pass `--node TARGET`
 only when you want to inspect a cluster that is not saved as the active cluster.
 

@@ -143,6 +143,20 @@ impl Registry {
             .collect()
     }
 
+    /// Every registered node with its seconds since the last heartbeat and its health.
+    pub fn liveness(&self) -> Vec<(NodeId, u64, NodeHealth)> {
+        self.nodes
+            .iter()
+            .map(|(id, node)| {
+                (
+                    id.clone(),
+                    node.last_heartbeat.elapsed().as_secs(),
+                    node.health.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }

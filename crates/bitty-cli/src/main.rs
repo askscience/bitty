@@ -37,7 +37,6 @@ use model_store::{
     copy_model, installed_models, pull_model, pull_stage, remove_model, resolve_model,
 };
 use settings::BittySettings;
-use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,6 +49,14 @@ const DEFAULT_TCP_CLUSTER: &str = "127.0.0.1:50051";
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+    // the writer of a background node's log: it reads what the node prints and nothing else
+    if raw_args.first().is_some_and(|arg| arg == "node-log") {
+        let data_dir = raw_args
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| bitty_data_dir(None));
+        return logger::copy_lines_into_log(&data_dir).map_err(Into::into);
+    }
     load_env_file(&bitty_data_dir(None).join("env"));
     if let Some(index) = raw_args.iter().position(|arg| arg == "--data-dir") {
         if let Some(data_dir) = raw_args.get(index + 1) {
@@ -472,6 +479,7 @@ async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
                     Some(stale),
                 )?;
                 refuse_stage_past_memory(&path)?;
+                *CURRENT_STAGE.lock().unwrap_or_else(|err| err.into_inner()) = Some(path.clone());
                 Ok(path)
             });
         Some(source)
@@ -1455,6 +1463,53 @@ fn run_updater_for_the_leader() {
     }
 }
 
+/// The stage file the engine of this node runs on, for `bitty ask NODE clean`.
+static CURRENT_STAGE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The files of this node, for the leader.
+fn node_files_report(config: &NodeConfig) -> String {
+    let settings = BittySettings::load(bitty_data_dir(config.data_dir.as_deref()));
+    let report = format!(
+        "node {} build {}\n{}",
+        config.node_id,
+        bitty_version(),
+        model_store::files_report(&settings)
+    );
+    clip_report(without_tokens(&report))
+}
+
+/// Removes the stage files this node does not use, and says what went.
+fn node_clean(config: &NodeConfig) -> String {
+    let settings = BittySettings::load(bitty_data_dir(config.data_dir.as_deref()));
+    let keep = CURRENT_STAGE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let cleaned = model_store::clean_stages(&settings, &config.model, keep.as_deref());
+    eprintln!(
+        "bitty: cleaned at the leader's request: {}",
+        cleaned.lines().next().unwrap_or("")
+    );
+    clip_report(format!(
+        "node {} build {}\n{}",
+        config.node_id,
+        bitty_version(),
+        cleaned
+    ))
+}
+
+/// The end of a report, at most `NODE_REPORT_BYTES` long.
+fn clip_report(report: String) -> String {
+    if report.len() <= NODE_REPORT_BYTES {
+        return report;
+    }
+    let mut start = report.len() - NODE_REPORT_BYTES;
+    while !report.is_char_boundary(start) {
+        start += 1;
+    }
+    report[start..].to_string()
+}
+
 /// The most a report for the leader may be.
 const NODE_REPORT_BYTES: usize = 24 * 1024;
 
@@ -1507,7 +1562,7 @@ fn last_distinct_lines(text: &str, count: usize) -> String {
     let mut kept = Vec::new();
     for line in text.lines().rev() {
         // the number in front of a line is its time: two lines that differ only there are one
-        let kind = line.trim_start_matches(|c: char| c == '[' || c == ']' || c.is_ascii_digit());
+        let kind = logger::without_time(line);
         if kind.trim().is_empty() || kind.contains("bitty command: start --if-started") {
             continue;
         }
@@ -1676,6 +1731,11 @@ impl RemoteScheduler {
 /// Heartbeats that may fail in a row before the worker registers again.
 const HEARTBEAT_FAILURES_BEFORE_REJOIN: u32 = 5;
 
+/// The pause after the `failures`-th heartbeat in a row that failed, on top of the usual one.
+fn heartbeat_pause(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.min(5)).min(30))
+}
+
 /// How far the leader is: the shortest of the last round trips. The shortest one is the
 /// nearest to the time of the network alone, the others waited on something.
 #[derive(Default)]
@@ -1800,6 +1860,8 @@ async fn stay_registered(
                     match response.order.as_str() {
                         "" => {}
                         "logs" => report = node_report(config),
+                        "files" => report = node_files_report(config),
+                        "clean" => report = node_clean(config),
                         "update" => run_updater_for_the_leader(),
                         "restart" => {
                             if let Some(reason) = restart_for_the_leader(config) {
@@ -1823,6 +1885,8 @@ async fn stay_registered(
                         eprintln!("scheduler {label} does not answer; registering again");
                         break;
                     }
+                    // a leader that refuses is not asked again at once: 2, 4, 8 s, up to 30
+                    sleep(heartbeat_pause(failures)).await;
                 }
             }
         }
@@ -1869,6 +1933,15 @@ fn observed_tokens_per_second(profile: &HardwareProfile, measured: f64) -> f64 {
     } else {
         profile.effective_compute_score()
     }
+}
+
+/// A request from an iroh peer, marked with the peer for the leader's rate limit.
+fn peer_request<T>(message: T, token: &str, peer: &str) -> tonic::Request<T> {
+    let mut request = request_with_token(message, token);
+    request
+        .extensions_mut()
+        .insert(bitty_coordinator::network::PeerKey(peer.to_string()));
+    request
 }
 
 fn request_with_token<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -2081,8 +2154,8 @@ fn print_cluster_nodes(status: ClusterStatusResponse) {
     println!("Bitty nodes");
     println!("-----------");
     println!("NODE\tLAYERS\tSTAGE\tNEXT");
-    for assignment in status.assignments {
-        if let Some(range) = assignment.range {
+    for assignment in &status.assignments {
+        if let Some(range) = &assignment.range {
             println!(
                 "{}\t{}..{}\t{}\t{}",
                 assignment.node_id,
@@ -2091,6 +2164,45 @@ fn print_cluster_nodes(status: ClusterStatusResponse) {
                 assignment.model_stage,
                 assignment.next_node_id
             );
+        }
+    }
+    // a leader of an older build sends no node states
+    if status.nodes.is_empty() {
+        return;
+    }
+    println!();
+    println!("NODE\tBUILD\tOS\tRAM free/all\tVRAM\tDISK free\tRTT\tHEARTBEAT\tHEALTH");
+    for node in &status.nodes {
+        let profile = status
+            .profiles
+            .iter()
+            .find(|profile| profile.node_id == node.node_id);
+        let build = profile
+            .map(|profile| profile.build.chars().take(7).collect::<String>())
+            .filter(|build| !build.is_empty())
+            .unwrap_or_else(|| "?".into());
+        let os = profile.map_or("?", |profile| profile.os.as_str());
+        let gb = |mb: u64| format!("{:.1}", mb as f64 / 1024.0);
+        let ram = profile.map_or("?".into(), |profile| {
+            format!("{}/{} GB", gb(profile.available_ram_mb), gb(profile.ram_mb))
+        });
+        let vram = profile
+            .filter(|profile| profile.vram_mb > 0)
+            .map_or("-".into(), |profile| format!("{} GB", gb(profile.vram_mb)));
+        let disk = profile
+            .filter(|profile| profile.free_disk_mb > 0)
+            .map_or("-".into(), |profile| {
+                format!("{} GB", gb(profile.free_disk_mb))
+            });
+        let rtt = profile.map_or("?".into(), |profile| {
+            format!("{:.0} ms", profile.network_rtt_ms)
+        });
+        println!(
+            "{}\t{build}\t{os}\t{ram}\t{vram}\t{disk}\t{rtt}\t{}s ago\t{}",
+            node.node_id, node.heartbeat_age_secs, node.health
+        );
+        if !node.holdings.is_empty() {
+            println!("    {}", node.holdings);
         }
     }
 }
@@ -2397,7 +2509,7 @@ fn parse_start(args: &mut impl Iterator<Item = String>) -> Result<StartConfig, S
 }
 
 fn parse_ask(args: &mut impl Iterator<Item = String>) -> Result<AskConfig, String> {
-    let usage = "usage: bitty ask NODE logs|restart|update";
+    let usage = "usage: bitty ask NODE logs|files|clean|restart|update";
     let mut words = Vec::new();
     let mut data_dir = None;
     while let Some(arg) = args.next() {
@@ -2431,6 +2543,19 @@ fn run_ask(config: AskConfig) -> Result<(), Box<dyn std::error::Error>> {
         "logs" => println!(
             "asked {} for its logs: they come within seconds to {}",
             config.node,
+            data_dir
+                .join("logs")
+                .join(format!("node-{}.log", config.node))
+                .display()
+        ),
+        "files" | "clean" => println!(
+            "asked {} for {}: the answer comes within seconds to {}",
+            config.node,
+            if config.order == "files" {
+                "the list of its model files"
+            } else {
+                "removing the stage files it does not use"
+            },
             data_dir
                 .join("logs")
                 .join(format!("node-{}.log", config.node))
@@ -2899,6 +3024,8 @@ async fn handle_scheduler_frame(
     coordinator: NetworkCoordinator,
     cluster_token: &str,
 ) -> Result<IrohFrame, Box<dyn std::error::Error>> {
+    // the rate limit counts each peer on its own: over iroh there is no address to tell them by
+    let peer = remote_id.fmt_short().to_string();
     let response = match frame.op {
         SCHEDULER_REGISTER_WORKER => {
             let mut request: RegisterWorkerRequest =
@@ -2909,21 +3036,21 @@ async fn handle_scheduler_frame(
                 }
             }
             let response = coordinator
-                .register_worker(request_with_token(request, cluster_token))
+                .register_worker(peer_request(request, cluster_token, &peer))
                 .await?;
             IrohFrame::message(SCHEDULER_REGISTER_WORKER, "", &response.into_inner())
         }
         SCHEDULER_HEARTBEAT => {
             let request: HeartbeatRequest = frame.decode_message(SCHEDULER_HEARTBEAT)?;
             let response = coordinator
-                .heartbeat(request_with_token(request, cluster_token))
+                .heartbeat(peer_request(request, cluster_token, &peer))
                 .await?;
             IrohFrame::message(SCHEDULER_HEARTBEAT, "", &response.into_inner())
         }
         SCHEDULER_GENERATE => {
             let request: GenerateRequest = frame.decode_message(SCHEDULER_GENERATE)?;
             let response = coordinator
-                .generate(request_with_token(request, cluster_token))
+                .generate(peer_request(request, cluster_token, &peer))
                 .await?;
             let mut stream = response.into_inner();
             let mut tokens = Vec::new();
@@ -2935,7 +3062,7 @@ async fn handle_scheduler_frame(
         SCHEDULER_CLUSTER_STATUS => {
             let request: ClusterStatusRequest = frame.decode_message(SCHEDULER_CLUSTER_STATUS)?;
             let response = coordinator
-                .cluster_status(request_with_token(request, cluster_token))
+                .cluster_status(peer_request(request, cluster_token, &peer))
                 .await?;
             IrohFrame::message(SCHEDULER_CLUSTER_STATUS, "", &response.into_inner())
         }
@@ -3245,11 +3372,23 @@ async fn spawn_background_node(
 ) -> Result<(), Box<dyn std::error::Error>> {
     settings::ensure_parent(&runtime_state_path(&settings.data_dir))?;
     settings::ensure_parent(&logger::log_path(&settings.data_dir))?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(logger::log_path(&settings.data_dir))?;
+    let (log_reader, log) = std::io::pipe()?;
     let err_log = log.try_clone()?;
+    // what the node prints goes through `bitty node-log`, which puts the time on every line
+    // and rotates the log
+    let mut writer = Command::new(std::env::current_exe()?);
+    writer
+        .arg("node-log")
+        .arg(settings.data_dir.display().to_string())
+        .stdin(Stdio::from(log_reader))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        writer.creation_flags(0x0800_0000 | 0x0000_0200);
+    }
+    writer.spawn()?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("node")
@@ -3915,7 +4054,7 @@ fn print_help() {
     println!("  bitty cp SOURCE DEST");
     println!("  bitty settings get|set|path");
     println!("  bitty logs [--lines N|--path|--clear]");
-    println!("  bitty ask NODE logs|restart|update");
+    println!("  bitty ask NODE logs|files|clean|restart|update");
     println!("  bitty invite [--name NAME] [--replace]");
     println!("  bitty join INVITE_OR_NAME [--name NAME] [--model PATH]");
     println!("  bitty use NAME_OR_INVITE [--name NAME]");
