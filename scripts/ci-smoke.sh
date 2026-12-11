@@ -214,11 +214,12 @@ echo "== a node left stopped by a failed restart starts again"
 # longer in the registry. The default model is the small file under its name, so no download.
 put "$WORK/runtime/models/qwen4-35b-a3b/latest" "$first_part" "$3"
 printf 'pid = 1\nmode = "leader"\nmodel = "qwen3.5-35b-a3b"\ntarget = ""\n' > "$WORK/runtime/runtime/stopped.toml"
-# the whole output first: grep -q would close the pipe while bitty still prints, and on
-# Windows bitty dies on the closed pipe
-started="$(limited 180 "$BITTY" start --if-started --data-dir "$DATA/runtime")" \
+# to a file, not a pipe: grep -q would close the pipe while bitty still prints (on Windows
+# bitty dies on it), and $(...) would wait for the node that started, which keeps the pipe
+started="$WORK/started.txt"
+limited 180 "$BITTY" start --if-started --data-dir "$DATA/runtime" > "$started" \
     || die "bitty start --if-started failed on a node stopped by a failed restart"
-grep -q "running" <<< "$started" || die "a node stopped by a failed restart did not start again"
+grep -q "running" "$started" || die "a node stopped by a failed restart did not start again"
 grep -q 'qwen4-35b-a3b' "$state" || die "the node did not start with the default model"
 limited 180 "$BITTY" stop --data-dir "$DATA/runtime" || die "bitty stop"
 echo "ok"
