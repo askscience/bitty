@@ -61,6 +61,13 @@ was stopped with `bitty stop`: stopping by hand is remembered. A plain `bitty st
 that goes back to what the node was doing: a node that had joined a cluster
 joins it again.
 
+A restart that cannot start the node again does not count as a stop: the node
+stays marked as running, so step 4 tries again every minute and a later build
+can bring it back. Builds up to 3703246 left such a node stopped, as if by
+`bitty stop`; this happened to the nodes saved with Qwen3.5 when it left the
+registry. Step 4 also starts a node that was left stopped with a model name the
+registry no longer has, and the node takes the default model.
+
 A new build is published by the `Release` workflow on every push to the
 `qwen-llama-cpp` branch, after it has built both programs for Linux and
 Windows and run two nodes end to end on each. So a push reaches every machine

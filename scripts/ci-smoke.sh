@@ -206,4 +206,16 @@ two="$(pid_of)"
 limited 180 "$BITTY" start --if-started --data-dir "$DATA/runtime" | grep -q "running" || die "the node is not running after restart"
 limited 180 "$BITTY" stop --data-dir "$DATA/runtime" || die "bitty stop"
 [ ! -f "$state" ] || die "stop left the saved state behind"
+limited 180 "$BITTY" start --if-started --data-dir "$DATA/runtime"
+[ ! -f "$state" ] || die "start --if-started started a node stopped with bitty stop"
+
+echo "== a node left stopped by a failed restart starts again"
+# what builds up to 3703246 left behind: restart stopped the node, then its saved model was no
+# longer in the registry. The default model is the small file under its name, so no download.
+put "$WORK/runtime/models/qwen4-35b-a3b/latest" "$first_part" "$3"
+printf 'pid = 1\nmode = "leader"\nmodel = "qwen3.5-35b-a3b"\ntarget = ""\n' > "$WORK/runtime/runtime/stopped.toml"
+limited 180 "$BITTY" start --if-started --data-dir "$DATA/runtime" | grep -q "running" \
+    || die "a node stopped by a failed restart did not start again"
+grep -q 'qwen4-35b-a3b' "$state" || die "the node did not start with the default model"
+limited 180 "$BITTY" stop --data-dir "$DATA/runtime" || die "bitty stop"
 echo "ok"

@@ -862,7 +862,10 @@ async fn run_stop(config: StopConfig) -> Result<(), Box<dyn std::error::Error>> 
 
 async fn run_start(config: StartConfig) -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_settings(config.data_dir.as_deref());
-    if config.if_started && read_runtime_state(&settings.data_dir).is_none() {
+    if config.if_started
+        && read_runtime_state(&settings.data_dir).is_none()
+        && !stopped_by_a_failed_restart(&settings)
+    {
         return Ok(());
     }
     // after `bitty stop` a plain start goes back to what the node was doing: a worker joins
@@ -904,12 +907,44 @@ async fn run_restart(config: StartConfig) -> Result<(), Box<dyn std::error::Erro
     });
     let model = config.model.or_else(|| {
         saved
-            .map(|state| state.model)
+            .as_ref()
+            .map(|state| state.model.clone())
             .filter(|model| !model.is_empty())
     });
-    ensure_background_runtime(&settings, model, join).await?;
+    if let Err(err) = ensure_background_runtime(&settings, model, join).await {
+        // The node was running and was only meant to start again. Left stopped, it would
+        // look like `bitty stop`: the updater would never start it again, not even on a build
+        // that fixes what went wrong. With the state back it tries again every minute.
+        if let Some(state) = saved.as_ref() {
+            if read_runtime_state(&settings.data_dir).is_none() {
+                let _ = write_runtime_state(&settings.data_dir, state);
+            }
+        }
+        return Err(err);
+    }
     print_runtime_summary(&settings);
     Ok(())
+}
+
+/// A node that `bitty restart` stopped and could not start again, because the model it had
+/// saved left the registry. Builds up to 3703246 left it that way (Qwen3.5 on 2026-12-11):
+/// stopped as if by `bitty stop`, so the updater never started it again. A saved file path
+/// does not count: a model removed by hand after `bitty stop` must not start a download.
+fn stopped_by_a_failed_restart(settings: &BittySettings) -> bool {
+    let Some(stopped) = read_state_file(&stopped_state_path(&settings.data_dir)) else {
+        return false;
+    };
+    let model = stopped.model.trim();
+    let is_a_name = !model.is_empty()
+        && !model.contains('/')
+        && !model.contains('\\')
+        && !model.ends_with(".gguf");
+    is_a_name && !model_is_known(settings, model)
+}
+
+fn model_is_known(settings: &BittySettings, model: &str) -> bool {
+    model_store::whole_model_path(settings, model).is_some()
+        || model_store::has_stage_source(settings, model)
 }
 
 async fn run_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -3374,9 +3409,7 @@ async fn ensure_background_runtime(
 /// model left the registry (Qwen3.5 on 2026-12-11) would otherwise fail to start every minute
 /// and never reach the leader, which tells it the model of the network.
 fn known_model_or_default(settings: &BittySettings, model: String) -> String {
-    let known = model_store::whole_model_path(settings, &model).is_some()
-        || model_store::has_stage_source(settings, &model);
-    if known {
+    if model_is_known(settings, &model) {
         return model;
     }
     match model_store::registry_models().into_iter().next() {
