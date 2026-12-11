@@ -65,6 +65,7 @@ pub struct NetworkCoordinator {
     /// The lower quantizations of the model the nodes can fetch, with their size against the
     /// model file; the planner gives them to the slower nodes.
     low_quantizations: Vec<(Quantization, f64)>,
+    first_stage_layers: u32,
     /// Where the answers given before are kept as a source of guesses, and the history
     /// itself, opened on the first request.
     guess_dir: Option<PathBuf>,
@@ -345,6 +346,7 @@ impl NetworkCoordinator {
             draft_path: None,
             draft: Arc::default(),
             low_quantizations: Vec::new(),
+            first_stage_layers: 1,
             guess_dir: None,
             guess_history: Arc::default(),
             guess_tuning: Arc::default(),
@@ -459,6 +461,12 @@ impl NetworkCoordinator {
 
     /// The lower quantizations of the model the nodes can fetch (`Q3`, `Q2`) with the size of
     /// their weights against the model file. Without them every node loads the model file.
+    /// The fewest layers the first range can have (see `SchedulerConfig`).
+    pub fn with_first_stage_layers(mut self, layers: u32) -> Self {
+        self.first_stage_layers = layers.max(1);
+        self
+    }
+
     pub fn with_low_quantizations(mut self, quantizations: Vec<(Quantization, f64)>) -> Self {
         self.low_quantizations = quantizations;
         self
@@ -754,6 +762,7 @@ impl NetworkCoordinator {
         let started = Instant::now();
         let halda = Halda::new(SchedulerConfig {
             low_quantizations: self.low_quantizations.clone(),
+            first_stage_layers: self.first_stage_layers,
             ..SchedulerConfig::default()
         });
         let fresh = halda.assign(&profiles, &self.layers);

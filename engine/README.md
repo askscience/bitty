@@ -1,11 +1,11 @@
 # Stage engine (patched llama.cpp)
 
-Bitty splits Qwen3.5-35B-A3B into contiguous layer ranges ("stages") that run on
+Bitty splits Qwen4-35B-A3B into contiguous layer ranges ("stages") that run on
 different peers. The compute engine is llama.cpp with a small patch that lets one
 process load and run only a layer range.
 
 - Upstream: https://github.com/ggml-org/llama.cpp
-- Pinned commit: `45c8ea837489be1304500dd1d298f2a671c985d4`
+- Pinned commit: `7bc939427c7bb76d770e90d944790db5bc3eabfd`
 - Patch: `llama-cpp-stage.patch`
 
 ## What the patch does
@@ -25,15 +25,23 @@ process load and run only a layer range.
   file that holds only its own tensors (see "Stage files" below).
 - KV cache and recurrent (Gated DeltaNet) state are allocated only for the
   layers in the range.
-- Only the `qwen35` and `qwen35moe` architectures are supported; other
-  architectures refuse a stage range.
+- Only the `qwen4exp` architecture (Qwen4) is supported; other architectures
+  refuse a stage range. Until 2026-12-11 the patch was for `qwen35` and
+  `qwen35moe` (Qwen3.5) on an older llama.cpp; the notes below on the 0.8B and
+  35B Qwen3.5 models are from then.
+- Qwen4 specifics: the hidden state between stages is the whole hyper-connection
+  residual, 4 streams of 2048 values (`llama_model_n_embd_out`, 8192 per token);
+  the n-gram table (`per_layer_token_embd`, the second file of the model) and its
+  layer must be in the first stage, which has the token ids; the MTP block goes
+  with the last stage. A stage with only recurrent or only attention layers
+  builds no inputs for the kind it lacks.
 
 ## Build and check
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
-git checkout 45c8ea837489be1304500dd1d298f2a671c985d4
+git checkout 7bc939427c7bb76d770e90d944790db5bc3eabfd
 git apply ../llama-cpp-stage.patch
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_EXAMPLES=ON \
       -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF
@@ -55,7 +63,7 @@ The Rust side has an end-to-end test that chains three stage processes and
 compares them with the whole model:
 
 ```sh
-BITTY_STAGE_BIN=$PWD/build/bin/bitty-stage BITTY_TEST_MODEL=/path/to/Qwen3.5-0.8B-Q4_K_M.gguf \
+BITTY_STAGE_BIN=$PWD/build/bin/bitty-stage BITTY_TEST_MODEL=/path/to/model.gguf BITTY_TEST_RANDOM_WEIGHTS=1 \
     cargo test -p bitty-inference --test stage_engine -- --nocapture
 ```
 
@@ -70,7 +78,7 @@ the full metadata (hyperparameters, tokenizer) and only the tensors of one layer
 range, plus the keys `bitty.stage.layer_start` / `bitty.stage.layer_end`:
 
 ```sh
-bitty pull qwen3.5-35b-a3b --layers 10..20      # END is not included
+bitty pull qwen4-35b-a3b --layers 10..20      # END is not included
 bitty pull /path/to/model.gguf --layers 0..10 --output stage-0-10.gguf
 bitty pull https://host/model.gguf --layers 30..40
 ```
@@ -413,6 +421,23 @@ by llama.cpp's built-in ChatML formatter, not by the Jinja template of the
 model, with the opening of the reasoning block added as the template does.
 
 ## Verified so far
+
+Qwen4-35B-A3B UD-Q4_K_M (`qwen4exp`, 40 layers plus one MTP block, two files),
+CPU, 2026-12-11: logits bit-identical to the whole model (max difference 0) for
+cuts `10,20,30` and `2,13,14` (a first stage of two layers, and a stage of one
+recurrent layer), from the whole model and from the four stage files `bitty
+pull` cuts from the two files (16.0, 5.0, 5.0 and 6.8 GiB: the first holds the
+11.5 GB n-gram table). Whole model on this machine's CPU: 7.3 tokens/s.
+
+The release checks run a Qwen4 of four layers with random weights (written by
+llama.cpp's `test-llama-archs`, which the patch makes save four layers) with the
+real tokenizer put on it by `scripts/make-test-model.py`: 119 MB.
+
+Vulkan on a Radeon RX 5500M (RADV, 8 GB): with layers on the card Qwen4 was
+slower than the processor (3.5 to 5.3 tokens/s against 7.3), and a prompt lost
+the device. Bitty keeps Qwen4 on the processor (`BITTY_GPU_QWEN4=1` tries the
+card). llama.cpp issue 21724 (`GGML_VK_MAX_NODES_PER_SUBMIT`) is the likely
+cause of the lost device; not tried yet.
 
 Qwen3.5-0.8B Q4_K_M (dense `qwen35`, 24 layers), CPU: logits are bit-identical
 to the whole model (max difference 0) for cuts `8,16`, `12`, `3,4,13,23`,

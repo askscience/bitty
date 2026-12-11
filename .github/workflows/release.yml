@@ -21,15 +21,54 @@ concurrency:
 
 env:
   # keep in step with engine/README.md
-  LLAMA_COMMIT: 45c8ea837489be1304500dd1d298f2a671c985d4
+  LLAMA_COMMIT: 7bc939427c7bb76d770e90d944790db5bc3eabfd
   # the SDK the engine for graphics cards is built with on Windows
   VULKAN_VERSION: 1.4.313.2
-  TEST_MODEL_URL: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf
+  # the header of the published model: its tokenizer goes on the small test model
+  TOKENIZER_URL: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
   CARGO_TERM_COLOR: always
+  # the test model has random weights: tests do not hold it to a sensible answer
+  BITTY_TEST_RANDOM_WEIGHTS: "1"
 
 jobs:
+  # A Qwen4 of four layers with random weights and the real tokenizer: llama.cpp's
+  # test-llama-archs writes the model, scripts/make-test-model.py puts the vocabulary on it.
+  test-model:
+    name: test model
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test model cache
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: test-model
+          key: test-model-qwen4-${{ env.LLAMA_COMMIT }}-${{ hashFiles('engine/llama-cpp-stage.patch', 'scripts/make-test-model.py') }}
+      - name: Make the test model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          git init -q llama.cpp
+          cd llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp
+          git fetch -q --depth 1 origin "$LLAMA_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply ../engine/llama-cpp-stage.patch
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build --target test-llama-archs --parallel 4
+          mkdir -p ../test-model
+          build/bin/test-llama-archs -a qwen4exp -s 7 -o ../test-model
+          cd ../test-model
+          curl --fail --location --silent --show-error --retry 3 --range 0-33554431 "$TOKENIZER_URL" --output header.gguf
+          python3 -I ../scripts/make-test-model.py qwen4exp-moe.gguf header.gguf model.gguf
+          rm qwen4exp-moe.gguf header.gguf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-model
+          path: test-model/model.gguf
+
   build:
     name: ${{ matrix.name }}
+    needs: test-model
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -124,19 +163,10 @@ jobs:
           build_engine -vulkan-avx "${no_avx2[@]}" -DGGML_VULKAN=ON
           build_engine -vulkan-sse "${no_avx2[@]}" -DGGML_AVX=OFF -DGGML_VULKAN=ON
 
-      - name: Test model cache
-        id: model
-        uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
+          name: test-model
           path: test-model
-          key: test-model-qwen3.5-0.8b-q4_k_m
-          enableCrossOsArchive: true
-
-      - name: Download the test model
-        if: steps.model.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p test-model
-          curl --fail --location --silent --show-error --retry 3 "$TEST_MODEL_URL" --output test-model/model.gguf
 
       - name: Stage engine test
         run: |

@@ -141,7 +141,7 @@ bitty share home                      # starts the node, prints the invite
 bitty connect 'iroh://...' --name home
 
 # anywhere
-bitty run qwen3.5-35b-a3b "hello"
+bitty run qwen4-35b-a3b "hello"
 ```
 
 No machine needs the whole 22 GB model. A node downloads the vocabulary and
@@ -247,7 +247,7 @@ leader, by its name in the registry or by the URL of the GGUF. A background node
 that runs another model saves that name, ends, and is started again with it by
 `bitty start --if-started`, which the updater runs every minute. So the whole
 network goes to another model with one command on the leader, for example
-`bitty restart --model qwen3.5-0.8b`, and comes back the same way. The layers of
+`bitty restart --model qwen4-35b-a3b`, and comes back the same way. The layers of
 the first model stay on the disks, and the plan of each model has its own file
 (`plan-NAME`), so coming back fetches nothing again. A node started with a file
 of its own, a path outside the model directory, keeps that file.

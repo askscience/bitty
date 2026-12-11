@@ -536,6 +536,10 @@ async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
         let network_model = model_store::network_name(&node_settings, &config.model);
         let mut coordinator = NetworkCoordinator::new(leader_layers(&model_file, config.layers))
             .with_model_path(&model_file)
+            .with_first_stage_layers(
+                bitty_model::ModelMetadata::from_gguf_path(&model_file)
+                    .map_or(1, |metadata| metadata.first_stage_layers()),
+            )
             .with_plan_file(data_dir.join(plan_file_name(network_model.as_deref())))
             .with_model_name(network_model)
             .with_orders(data_dir.join("orders"), data_dir.join("logs"))
@@ -1163,7 +1167,7 @@ async fn run_connect(config: JoinConfig) -> Result<(), Box<dyn std::error::Error
     remember_active_cluster(&data_dir, &invite)?;
     ensure_background_runtime(&settings, config.model, Some(invite)).await?;
     println!("connected to cluster `{name}`");
-    println!("You can now run: bitty run qwen3.5-35b-a3b \"hello\"");
+    println!("You can now run: bitty run qwen4-35b-a3b \"hello\"");
     Ok(())
 }
 
@@ -3663,7 +3667,7 @@ fn default_model_path(data_dir: &Path) -> String {
         .unwrap_or_else(|| {
             settings
                 .models_dir
-                .join("qwen3.5-35b-a3b/latest/Qwen3.5-35B-A3B-Q4_K_M.gguf")
+                .join("qwen4-35b-a3b/latest/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
                 .display()
                 .to_string()
         })
@@ -4120,7 +4124,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("runtime")).unwrap();
         let config = NodeConfig {
-            model: "qwen3.5-35b-a3b".into(),
+            model: "qwen4-35b-a3b".into(),
             data_dir: Some(dir.display().to_string()),
             node_id: "n".into(),
             listen: String::new(),
@@ -4133,19 +4137,16 @@ mod tests {
             cluster_token: None,
         };
         // the same model, by name or by the path of the installed file, is not another model
-        assert_eq!(other_model_of_the_leader(&config, "qwen3.5-35b-a3b"), None);
+        assert_eq!(other_model_of_the_leader(&config, "qwen4-35b-a3b"), None);
         assert_eq!(other_model_of_the_leader(&config, ""), None);
         let installed = NodeConfig {
             model: dir
-                .join("models/qwen3.5-35b-a3b/latest/Qwen3.5-35B-A3B-Q4_K_M.gguf")
+                .join("models/qwen4-35b-a3b/latest/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
                 .display()
                 .to_string(),
             ..config.clone()
         };
-        assert_eq!(
-            other_model_of_the_leader(&installed, "qwen3.5-35b-a3b"),
-            None
-        );
+        assert_eq!(other_model_of_the_leader(&installed, "qwen4-35b-a3b"), None);
         // a file of this machine alone is kept
         let own = NodeConfig {
             model: "/somewhere/else.gguf".into(),
@@ -4176,7 +4177,7 @@ mod tests {
         let state = RuntimeState {
             pid: std::process::id(),
             mode: "worker".into(),
-            model: "qwen3.5-35b-a3b".into(),
+            model: "qwen4-35b-a3b".into(),
             target: "iroh://leader?token=abc".into(),
         };
         write_runtime_state(&dir, &state).unwrap();
@@ -4201,7 +4202,7 @@ mod tests {
         let state = RuntimeState {
             pid: u32::MAX - 7,
             mode: "worker".into(),
-            model: "qwen3.5-35b-a3b".into(),
+            model: "qwen4-35b-a3b".into(),
             target: "iroh://leader?token=abc".into(),
         };
         write_runtime_state(&dir, &state).unwrap();
@@ -4367,7 +4368,7 @@ mod tests {
         assert!(matches!(
             Cli::parse(vec![
                 "run".into(),
-                "qwen3.5-35b-a3b".into(),
+                "qwen4-35b-a3b".into(),
                 "hello".into(),
                 "--num-predict".into(),
                 "4".into()
@@ -4376,16 +4377,11 @@ mod tests {
             CliCommand::Run(RunConfig { max_tokens: 4, .. })
         ));
         assert!(matches!(
-            Cli::parse(vec![
-                "run".into(),
-                "qwen3.5-35b-a3b".into(),
-                "--local".into()
-            ])
-            .unwrap(),
+            Cli::parse(vec!["run".into(), "qwen4-35b-a3b".into(), "--local".into()]).unwrap(),
             CliCommand::Run(RunConfig { local: true, .. })
         ));
         assert!(matches!(
-            Cli::parse(vec!["pull".into(), "qwen3.5-35b-a3b".into()]).unwrap(),
+            Cli::parse(vec!["pull".into(), "qwen4-35b-a3b".into()]).unwrap(),
             CliCommand::Pull(ModelCommand { .. })
         ));
         assert!(matches!(
@@ -4410,7 +4406,7 @@ mod tests {
                 "settings".into(),
                 "set".into(),
                 "default_model".into(),
-                "qwen3.5-35b-a3b".into()
+                "qwen4-35b-a3b".into()
             ])
             .unwrap(),
             CliCommand::Settings(SettingsCommand::Set { .. })
@@ -4463,7 +4459,7 @@ mod tests {
             Cli::parse(vec![
                 "start".into(),
                 "--model".into(),
-                "qwen3.5-35b-a3b".into()
+                "qwen4-35b-a3b".into()
             ])
             .unwrap(),
             CliCommand::Start(StartConfig { model: Some(_), .. })
@@ -4631,7 +4627,7 @@ mod tests {
     fn parses_pull_with_a_layer_range() {
         let command = Cli::parse(vec![
             "pull".into(),
-            "qwen3.5-35b-a3b".into(),
+            "qwen4-35b-a3b".into(),
             "--layers".into(),
             "10..20".into(),
         ])

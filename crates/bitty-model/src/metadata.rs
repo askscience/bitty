@@ -78,8 +78,11 @@ impl ModelMetadata {
         // The declared block count comes first: a stage file holds only some of the blocks and
         // a vocabulary file none.
         let block_key = format!("{architecture}.block_count");
+        // the MTP blocks after the trunk are not layers of their own: they go with the last stage
+        let nextn_key = format!("{architecture}.nextn_predict_layers");
+        let nextn = metadata_u64(&gguf, &[nextn_key.as_str()]).unwrap_or(0);
         let layer_count = metadata_u64(&gguf, &[block_key.as_str()])
-            .map(|count| count as u32)
+            .map(|count| count.saturating_sub(nextn) as u32)
             .filter(|count| *count > 0)
             .or_else(|| {
                 tensors
@@ -93,6 +96,12 @@ impl ModelMetadata {
         let hidden_size = metadata_u64(&gguf, &[hidden_key.as_str(), "llama.embedding_length"])
             .or_else(|| infer_hidden_size(&gguf.tensors))
             .unwrap_or(0) as u32;
+        // with hyper-connections (Qwen4) the hidden state handed between layers is that many
+        // copies wide
+        let streams_key = format!("{architecture}.hyper_connection.count");
+        let streams = metadata_u64(&gguf, &[streams_key.as_str()])
+            .unwrap_or(1)
+            .max(1);
         let quantization = dominant_quantization(&tensors);
         let recurrent_state_bytes = recurrent_state_bytes(&gguf, &architecture);
 
@@ -100,7 +109,7 @@ impl ModelMetadata {
             architecture,
             layer_count,
             hidden_size,
-            activation_bytes: hidden_size as u64 * 2,
+            activation_bytes: hidden_size as u64 * streams * 2,
             quantization,
             tokenizer_path,
             tensors,
@@ -116,6 +125,17 @@ impl ModelMetadata {
             .filter(|tensor| tensor.name.contains(".ssm_"))
             .filter_map(|tensor| tensor.layer_id)
             .collect()
+    }
+
+    /// The fewest layers the first stage can have: it must hold every layer that reads the
+    /// token ids, as the n-gram layer of Qwen4 does (`blk.N.ple_*`).
+    pub fn first_stage_layers(&self) -> u32 {
+        self.tensors
+            .iter()
+            .filter(|tensor| tensor.name.contains(".ple_"))
+            .filter_map(|tensor| tensor.layer_id)
+            .max()
+            .map_or(1, |layer| layer + 1)
     }
 
     /// The memory beyond the weights the engine keeps for each recurrent layer of the file,

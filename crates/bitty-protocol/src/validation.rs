@@ -1,6 +1,8 @@
 use crate::{ActivationTensor, GenerateRequest, Logits, ProtocolConversionError};
 
-pub const MAX_ACTIVATION_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// A whole prompt of a session goes through a stage at once: 8192 tokens of a Qwen4 hidden state
+/// (4 streams of 2048 values, f16) are 128 MiB.
+pub const MAX_ACTIVATION_PAYLOAD_BYTES: usize = 160 * 1024 * 1024;
 pub const MAX_ACTIVATION_RANK: usize = 8;
 pub const MAX_PROMPT_TOKENS: usize = 32 * 1024;
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;

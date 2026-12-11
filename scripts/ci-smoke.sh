@@ -155,12 +155,14 @@ PIDS=()
 sleep 3
 
 echo "== the leader names the model"
-# both names are the same small file here: what counts is that the names differ
+# the leader serves the registry model, here the small file under its name; the other node runs
+# a file of another model in its store
+first_part=Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 put() { mkdir -p "$1"; ln "$3" "$1/$2" 2> /dev/null || cp "$3" "$1/$2"; }
-put "$WORK/m0/models/qwen3.5-0.8b/latest" Qwen3.5-0.8B-Q4_K_M.gguf "$3"
-put "$WORK/m1/models/qwen3.5-0.8b/latest" Qwen3.5-0.8B-Q4_K_M.gguf "$3"
-put "$WORK/m1/models/qwen3.5-35b-a3b/latest" Qwen3.5-35B-A3B-Q4_K_M.gguf "$3"
-"$BITTY" node --no-iroh --model qwen3.5-0.8b --layers 24 --listen 127.0.0.1:50551 --worker-listen 127.0.0.1:50561 \
+put "$WORK/m0/models/qwen4-35b-a3b/latest" "$first_part" "$3"
+put "$WORK/m1/models/qwen4-35b-a3b/latest" "$first_part" "$3"
+put "$WORK/m1/models/older-model/latest" older.gguf "$3"
+"$BITTY" node --no-iroh --model qwen4-35b-a3b --layers 24 --listen 127.0.0.1:50551 --worker-listen 127.0.0.1:50561 \
     --node-id m0 --cluster-token tok --data-dir "$DATA/m0" > "$WORK/m0.log" 2>&1 &
 PIDS+=("$!")
 follower() {
@@ -169,12 +171,12 @@ follower() {
 }
 other=""
 for _ in $(seq 1 20); do
-    follower qwen3.5-35b-a3b || [ "$?" != 124 ] || die "a node with another model did not stop by itself"
-    if grep -q "the leader serves qwen3.5-0.8b" "$WORK/m1.log"; then other=seen; break; fi
+    follower "$(native "$WORK/m1/models/older-model/latest/older.gguf")" || [ "$?" != 124 ] || die "a node with another model did not stop by itself"
+    if grep -q "the leader serves qwen4-35b-a3b" "$WORK/m1.log"; then other=seen; break; fi
     sleep 2
 done
 [ -n "$other" ] || die "a node with another model was not told the model of the leader"
-"$BITTY" node --no-iroh --model qwen3.5-0.8b --layers 24 --join 127.0.0.1:50551 --listen 127.0.0.1:50571 \
+"$BITTY" node --no-iroh --model qwen4-35b-a3b --layers 24 --join 127.0.0.1:50551 --listen 127.0.0.1:50571 \
     --node-id m1 --cluster-token tok --data-dir "$DATA/m1" > "$WORK/m1-again.log" 2>&1 &
 PIDS+=("$!")
 named=""

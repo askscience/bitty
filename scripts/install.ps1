@@ -243,7 +243,7 @@ function Invoke-Install {
     Write-Host 'Open a new terminal so that PATH is picked up, then:'
     Write-Host '  first machine:   bitty share home        (prints the invite)'
     Write-Host "  other machines:  bitty connect 'INVITE' --name home"
-    Write-Host '  then, anywhere:  bitty run qwen3.5-35b-a3b "hello"'
+    Write-Host '  then, anywhere:  bitty run qwen4-35b-a3b "hello"'
 }
 
 # What the scheduled task runs. Silent: what happens goes to update.log.

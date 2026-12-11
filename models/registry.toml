@@ -1,40 +1,26 @@
 # Built-in Bitty model registry. Bitty serves a single model, split into layer ranges across peers.
+#
+# A model published in several files names the first one (`-00001-of-00002.gguf`): bitty fetches
+# the others next to it. Qwen4's second file is its n-gram table, which only the first stage reads.
 
 [[model]]
-name = "qwen3.5-35b-a3b"
+name = "qwen4-35b-a3b"
 tag = "latest"
-display_name = "Qwen3.5 35B A3B (Q4_K_M)"
+display_name = "Qwen4 35B A3B (UD-Q4_K_M)"
 backend = "llama-cpp"
 quantization = "q4_k_m"
-filename = "Qwen3.5-35B-A3B-Q4_K_M.gguf"
+filename = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 layers = 40
-url = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-Q4_K_M.gguf"
-source = "unsloth/Qwen3.5-35B-A3B-GGUF"
+url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+source = "unsloth/Qwen4-35B-A3B-GGUF"
 temperature = 0.7
 num_predict = 128
 num_ctx = 8192
-draft_filename = "Qwen3.5-0.8B-Q4_K_M.gguf"
-draft_url = "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
-# Lower quantizations the leader gives to the slower nodes, with the size of the file against
-# the one above (15.23 and 11.32 GiB against 20.50).
-q3_filename = "Qwen3.5-35B-A3B-Q3_K_M.gguf"
-q3_url = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-Q3_K_M.gguf"
-q3_ratio = 0.743
-q2_filename = "Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf"
-q2_url = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf"
-q2_ratio = 0.552
-
-# Small enough for any machine: for tests of the network, where the model is not the point.
-[[model]]
-name = "qwen3.5-0.8b"
-tag = "latest"
-display_name = "Qwen3.5 0.8B (Q4_K_M)"
-backend = "llama-cpp"
-quantization = "q4_k_m"
-filename = "Qwen3.5-0.8B-Q4_K_M.gguf"
-layers = 24
-url = "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
-source = "unsloth/Qwen3.5-0.8B-GGUF"
-temperature = 0.7
-num_predict = 128
-num_ctx = 8192
+# Lower quantizations the leader gives to the slower nodes, with the size of the first file
+# against the one above (19.36 and 16.16 GB against 23.66; the n-gram table is the same file).
+q3_filename = "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+q3_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+q3_ratio = 0.818
+q2_filename = "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
+q2_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
+q2_ratio = 0.683

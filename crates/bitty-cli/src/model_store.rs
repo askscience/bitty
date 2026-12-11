@@ -157,16 +157,24 @@ pub fn pull_model(
     if spec.url.is_empty() {
         return Err(format!("model {} has no download URL", spec.id()).into());
     }
-    let status = std::process::Command::new("curl")
-        .arg("-L")
-        .arg("--fail")
-        .arg("--progress-bar")
-        .arg("-o")
-        .arg(&model_path)
-        .arg(&spec.url)
-        .status()?;
-    if !status.success() {
-        return Err(format!("download failed for {}", spec.id()).into());
+    // a model in several files comes as all of them, side by side
+    let paths = bitty_model::split_parts(&model_path.to_string_lossy());
+    let urls = bitty_model::split_parts(&spec.url);
+    for (path, url) in paths.iter().zip(&urls).rev() {
+        if Path::new(path).exists() {
+            continue;
+        }
+        let status = std::process::Command::new("curl")
+            .arg("-L")
+            .arg("--fail")
+            .arg("--progress-bar")
+            .arg("-o")
+            .arg(path)
+            .arg(url)
+            .status()?;
+        if !status.success() {
+            return Err(format!("download failed for {}", spec.id()).into());
+        }
     }
     write_manifest(settings, &spec, &model_path)?;
     Ok(spec)
@@ -318,7 +326,19 @@ fn pull_stage_of(
     ensure_parent(&dest)?;
     let whole = spec.model_path(settings);
     let report = if !is_url && whole.exists() {
-        bitty_model::write_stage_file(&bitty_model::FileSource::new(whole), start, end, &dest)?
+        // a model in several files: the others sit next to the first one (a file that only
+        // has the name of a first part is taken alone)
+        let parts: Vec<bitty_model::FileSource> =
+            bitty_model::split_parts(&whole.to_string_lossy())
+                .into_iter()
+                .filter(|part| Path::new(part).exists())
+                .map(bitty_model::FileSource::new)
+                .collect();
+        let sources: Vec<&dyn bitty_model::ByteSource> = parts
+            .iter()
+            .map(|part| part as &dyn bitty_model::ByteSource)
+            .collect();
+        bitty_model::write_stage_file_from(&sources, start, end, &dest)?
     } else if let Some(wider) = wider_stage(settings, &spec, start, end, &dest) {
         eprintln!(
             "bitty: layers {start}..{end} are taken from {}",
@@ -328,8 +348,15 @@ fn pull_stage_of(
     } else if spec.url.is_empty() {
         return Err(format!("model {} has no download URL", spec.id()).into());
     } else {
-        let source = bitty_model::HttpSource::new(&spec.url).with_cancel(cancel);
-        bitty_model::write_stage_file(&source, start, end, &dest)?
+        let parts: Vec<bitty_model::HttpSource> = bitty_model::split_parts(&spec.url)
+            .into_iter()
+            .map(|url| bitty_model::HttpSource::new(url).with_cancel(cancel.clone()))
+            .collect();
+        let sources: Vec<&dyn bitty_model::ByteSource> = parts
+            .iter()
+            .map(|part| part as &dyn bitty_model::ByteSource)
+            .collect();
+        bitty_model::write_stage_file_from(&sources, start, end, &dest)?
     };
     Ok((dest, report))
 }
@@ -793,7 +820,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = BittySettings::defaults(dir.clone());
         settings.models_dir = dir.clone();
-        let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
+        let model = find_registry_model("qwen4-35b-a3b").unwrap();
         let in_use = stage_path(&settings, &model, 20, 30);
         let old = stage_path(&settings, &model, 10, 34);
         let vocabulary = stage_path(&settings, &model, 0, 0);
@@ -805,10 +832,10 @@ mod tests {
         }
 
         // no layers loaded yet: only other models lose their stages
-        clean_stages(&settings, "qwen3.5-35b-a3b", None);
+        clean_stages(&settings, "qwen4-35b-a3b", None);
         assert!(old.exists() && in_use.exists() && !other_model.exists());
 
-        let report = clean_stages(&settings, "qwen3.5-35b-a3b", Some(&in_use));
+        let report = clean_stages(&settings, "qwen4-35b-a3b", Some(&in_use));
         assert!(report.starts_with("removed 1 stage files"), "{report}");
         assert!(!old.exists());
         assert!(in_use.exists() && vocabulary.exists() && whole.exists());
@@ -818,23 +845,32 @@ mod tests {
 
     #[test]
     fn registry_contains_qwen() {
-        let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
-        assert_eq!(model.filename, "Qwen3.5-35B-A3B-Q4_K_M.gguf");
+        let model = find_registry_model("qwen4-35b-a3b").unwrap();
+        assert_eq!(
+            model.filename,
+            "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+        );
     }
 
     #[test]
     fn the_registry_names_the_lower_quantizations() {
         use bitty_protocol::Quantization;
-        let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
+        let model = find_registry_model("qwen4-35b-a3b").unwrap();
         let q2 = quantized_spec(&model, Quantization::Q2).unwrap();
-        assert_eq!(q2.filename, "Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf");
-        assert!(q2.url.ends_with("/Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf"));
+        assert_eq!(q2.filename, "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf");
+        assert!(q2
+            .url
+            .ends_with("/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"));
         assert_eq!(q2.name, model.name);
         let q3 = quantized_spec(&model, Quantization::Q3).unwrap();
-        assert_eq!(q3.filename, "Qwen3.5-35B-A3B-Q3_K_M.gguf");
+        assert_eq!(q3.filename, "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf");
         assert_eq!(quantized_spec(&model, Quantization::Fp16).unwrap(), model);
         // a model without lower files has none
-        let small = find_registry_model("qwen3.5-0.8b").unwrap();
+        let small = ModelSpec {
+            name: "local".into(),
+            filename: "local.gguf".into(),
+            ..Default::default()
+        };
         assert!(quantized_spec(&small, Quantization::Q2).is_none());
     }
 
@@ -843,7 +879,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bitty-stages-{}", std::process::id()));
         let mut settings = BittySettings::defaults(dir.clone());
         settings.models_dir = dir.clone();
-        let model = find_registry_model("qwen3.5-35b-a3b").unwrap();
+        let model = find_registry_model("qwen4-35b-a3b").unwrap();
         let q2 = quantized_spec(&model, bitty_protocol::Quantization::Q2).unwrap();
         let wide = stage_path(&settings, &model, 10, 40);
         std::fs::create_dir_all(wide.parent().unwrap()).unwrap();

@@ -9,8 +9,13 @@
 //! - `blk.N.*` for every N in the range;
 //! - `token_embd.weight` in the first stage, and in the last one when the model has no separate
 //!   `output.weight` (tied output head);
-//! - `output*` tensors (final norm, LM head) in the last stage;
+//! - `output*` tensors (final norm, final mixer, LM head) in the last stage;
+//! - `per_layer_token_embd.*` (the n-gram table of Qwen4) in the first stage, the one that has
+//!   the token ids it reads;
 //! - any other tensor that is not tied to a block, which keeps unknown small tensors available.
+//!
+//! A model published in several files (`-00001-of-00002.gguf` …) gives one stage file: the
+//! metadata of the first file without its `split.*` entries, and the tensors of all of them.
 
 use crate::gguf::{parse_gguf_prefix, GgufError, GgufLayout, GgufMetadataValue, GgufTensorInfo};
 use std::fs::{File, OpenOptions};
@@ -332,7 +337,10 @@ pub fn stage_holds_tensor(
     if name == "token_embd.weight" {
         return first || (last && !has_output_weight);
     }
-    if name == "output.weight" || name == "output.bias" || name.starts_with("output_norm.") {
+    if name.starts_with("per_layer_token_embd.") {
+        return first;
+    }
+    if name.starts_with("output.") || name.starts_with("output_") {
         return last;
     }
     true
@@ -365,15 +373,45 @@ fn read_layout(
     }
 }
 
+/// The layers of the trunk: the declared blocks without the MTP ones that follow them, which
+/// go with the last stage.
 fn block_count(layout: &GgufLayout) -> Option<u32> {
     let metadata = &layout.header.metadata;
     let arch = match metadata.get("general.architecture") {
         Some(GgufMetadataValue::String(arch)) => arch.as_str(),
         _ => return None,
     };
-    match metadata.get(&format!("{arch}.block_count")) {
+    let read = |key: &str| match metadata.get(&format!("{arch}.{key}")) {
         Some(GgufMetadataValue::U64(count)) => u32::try_from(*count).ok(),
+        Some(GgufMetadataValue::I64(count)) => u32::try_from(*count).ok(),
         _ => None,
+    };
+    let blocks = read("block_count")?;
+    Some(blocks.saturating_sub(read("nextn_predict_layers").unwrap_or(0)))
+}
+
+/// The files a model is published in: `name-00001-of-00003.gguf` stands for the three of them,
+/// any other name for itself. Works on file names, paths and URLs alike.
+pub fn split_parts(name: &str) -> Vec<String> {
+    let parsed = name.rfind("-00001-of-").and_then(|at| {
+        let count = name.get(at + 10..at + 15)?;
+        let rest = &name[at + 15..];
+        if !rest.starts_with(".gguf") {
+            return None;
+        }
+        Some((at, count.parse::<u32>().ok()?))
+    });
+    match parsed {
+        Some((at, count)) if count > 1 => (1..=count)
+            .map(|part| {
+                format!(
+                    "{}-{part:05}-of-{count:05}{}",
+                    &name[..at],
+                    &name[at + 15..]
+                )
+            })
+            .collect(),
+        _ => vec![name.to_string()],
     }
 }
 
@@ -414,31 +452,57 @@ pub fn write_stage_file(
     end: u32,
     dest: &Path,
 ) -> Result<StageFileReport, StageFileError> {
-    let source_len = source.len()?;
-    let (layout, prefix) = read_layout(source, source_len)?;
+    write_stage_file_from(&[source], start, end, dest)
+}
+
+/// [`write_stage_file`] for a model published in several files, given in order: the first one
+/// carries the metadata.
+pub fn write_stage_file_from(
+    sources: &[&dyn ByteSource],
+    start: u32,
+    end: u32,
+    dest: &Path,
+) -> Result<StageFileReport, StageFileError> {
+    let mut layouts = Vec::with_capacity(sources.len());
+    let mut prefixes = Vec::with_capacity(sources.len());
+    let mut lens = Vec::with_capacity(sources.len());
+    let mut prefix_bytes = 0u64;
+    for source in sources {
+        let len = source.len()?;
+        let (layout, prefix) = read_layout(*source, len)?;
+        lens.push(len);
+        prefix_bytes += prefix.len() as u64;
+        layouts.push(layout);
+        prefixes.push(prefix);
+    }
+    let (Some(layout), Some(prefix)) = (layouts.first(), prefixes.first()) else {
+        return Err(StageFileError::Fetch("no source file".into()));
+    };
     let metadata = &layout.header.metadata;
-    let mut source_metadata = &prefix[layout.metadata_start as usize..layout.metadata_end as usize];
-    let mut source_metadata_count = layout.metadata_count;
     if let (Some(GgufMetadataValue::U64(from)), Some(GgufMetadataValue::U64(to))) =
         (metadata.get(STAGE_START_KEY), metadata.get(STAGE_END_KEY))
     {
         // A stage holds all of a narrower stage: layers a machine has need not come over the
-        // network again when the plan gives it fewer of them. The two entries that say what
-        // the source holds are the last ones this writer put, and they go.
-        let mut said = Vec::new();
-        put_u32_entry(&mut said, STAGE_START_KEY, *from as u32);
-        put_u32_entry(&mut said, STAGE_END_KEY, *to as u32);
-        let covers = *from <= u64::from(start) && u64::from(end) <= *to;
-        if !covers || !source_metadata.ends_with(&said) {
+        // network again when the plan gives it fewer of them.
+        if !(*from <= u64::from(start) && u64::from(end) <= *to) {
             return Err(StageFileError::SourceIsStage {
                 start: *from,
                 end: *to,
             });
         }
-        source_metadata = &source_metadata[..source_metadata.len() - said.len()];
-        source_metadata_count -= 2;
     }
-    let layers = block_count(&layout).ok_or(StageFileError::NoBlockCount)?;
+    // The metadata of the first file, without what says which stage or which part of a split
+    // model a file is: the stage file is one whole file, and says its own range at the end.
+    let mut source_metadata = Vec::new();
+    let mut source_metadata_count = 0u64;
+    for (key, from, to) in &layout.entries {
+        if key.starts_with("split.") || key == STAGE_START_KEY || key == STAGE_END_KEY {
+            continue;
+        }
+        source_metadata.extend_from_slice(&prefix[*from as usize..*to as usize]);
+        source_metadata_count += 1;
+    }
+    let layers = block_count(layout).ok_or(StageFileError::NoBlockCount)?;
     // 0..0 is the vocabulary file: every metadata value and no tensor
     let vocabulary_only = start == 0 && end == 0;
     if (start >= end && !vocabulary_only) || end > layers {
@@ -446,41 +510,52 @@ pub fn write_stage_file(
     }
 
     let alignment = layout.header.alignment.max(1);
-    let has_output_weight = layout
-        .header
-        .tensors
-        .iter()
-        .any(|tensor| tensor.name == "output.weight");
-    let mut kept: Vec<&GgufTensorInfo> = layout
-        .header
-        .tensors
-        .iter()
-        .filter(|tensor| stage_holds_tensor(&tensor.name, start, end, layers, has_output_weight))
-        .collect();
-    kept.sort_by_key(|tensor| tensor.offset);
-    for tensor in &kept {
-        let fits = layout
-            .data_start
-            .checked_add(tensor.offset)
-            .and_then(|at| at.checked_add(tensor.byte_len))
-            .is_some_and(|tensor_end| tensor_end <= source_len);
-        if !fits {
-            return Err(StageFileError::TensorOutOfBounds(tensor.name.clone()));
+    let has_output_weight = layouts.iter().any(|layout| {
+        layout
+            .header
+            .tensors
+            .iter()
+            .any(|tensor| tensor.name == "output.weight")
+    });
+    // (file, tensor), in the order of the files and, within one, of the bytes
+    let mut kept: Vec<(usize, &GgufTensorInfo)> = Vec::new();
+    for (part, layout) in layouts.iter().enumerate() {
+        let part_len = lens[part];
+        let mut of_part: Vec<&GgufTensorInfo> = layout
+            .header
+            .tensors
+            .iter()
+            .filter(|tensor| {
+                stage_holds_tensor(&tensor.name, start, end, layers, has_output_weight)
+            })
+            .collect();
+        of_part.sort_by_key(|tensor| tensor.offset);
+        for tensor in of_part {
+            let fits = layout
+                .data_start
+                .checked_add(tensor.offset)
+                .and_then(|at| at.checked_add(tensor.byte_len))
+                .is_some_and(|tensor_end| tensor_end <= part_len);
+            if !fits {
+                return Err(StageFileError::TensorOutOfBounds(tensor.name.clone()));
+            }
+            kept.push((part, tensor));
         }
     }
 
-    // Tensors that sit next to each other in the source are copied as one run, padding included,
+    // Tensors that sit next to each other in a source are copied as one run, padding included,
     // so a stage costs a handful of range requests instead of one per tensor.
     struct Run {
+        part: usize,
         source_offset: u64,
         len: u64,
     }
     let mut runs: Vec<Run> = Vec::new();
     let mut new_offsets = Vec::with_capacity(kept.len());
     let mut cursor = 0u64;
-    for tensor in &kept {
+    for (part, tensor) in &kept {
         match runs.last_mut() {
-            Some(run) if run.source_offset + run.len == tensor.offset => {
+            Some(run) if run.part == *part && run.source_offset + run.len == tensor.offset => {
                 new_offsets.push(cursor);
                 run.len += tensor.byte_len;
             }
@@ -488,6 +563,7 @@ pub fn write_stage_file(
                 cursor = align_to(cursor, alignment);
                 new_offsets.push(cursor);
                 runs.push(Run {
+                    part: *part,
                     source_offset: tensor.offset,
                     len: tensor.byte_len,
                 });
@@ -501,10 +577,10 @@ pub fn write_stage_file(
     header.extend_from_slice(&layout.header.version.to_le_bytes());
     header.extend_from_slice(&(kept.len() as u64).to_le_bytes());
     header.extend_from_slice(&(source_metadata_count + 2).to_le_bytes());
-    header.extend_from_slice(source_metadata);
+    header.extend_from_slice(&source_metadata);
     put_u32_entry(&mut header, STAGE_START_KEY, start);
     put_u32_entry(&mut header, STAGE_END_KEY, end);
-    for (tensor, offset) in kept.iter().zip(&new_offsets) {
+    for ((_, tensor), offset) in kept.iter().zip(&new_offsets) {
         put_string(&mut header, &tensor.name);
         header.extend_from_slice(&(tensor.dimensions.len() as u32).to_le_bytes());
         for dimension in &tensor.dimensions {
@@ -552,7 +628,7 @@ pub fn write_stage_file(
         // where the file already ends, counted from the end of the header
         let have = resume_at.map_or(0, |len| len - header.len() as u64);
         let mut written = 0u64;
-        let mut fetched = prefix.len() as u64;
+        let mut fetched = prefix_bytes;
         for run in &runs {
             let padding = align_to(written, alignment) - written;
             let run_start = written + padding;
@@ -561,8 +637,8 @@ pub fn write_stage_file(
                 let missing_padding = run_start.saturating_sub(have.max(written));
                 out.write_all(&vec![0u8; missing_padding as usize])?;
                 let skip = have.saturating_sub(run_start);
-                source.copy_range(
-                    layout.data_start + run.source_offset + skip,
+                sources[run.part].copy_range(
+                    layouts[run.part].data_start + run.source_offset + skip,
                     run.len - skip,
                     &mut out,
                 )?;
@@ -590,9 +666,12 @@ pub fn write_stage_file(
     Ok(StageFileReport {
         layer_count: layers,
         tensors: kept.len(),
-        source_tensors: layout.header.tensors.len(),
+        source_tensors: layouts
+            .iter()
+            .map(|layout| layout.header.tensors.len())
+            .sum(),
         bytes: std::fs::metadata(dest)?.len(),
-        source_bytes: source_len,
+        source_bytes: lens.iter().sum(),
         fetched_bytes: fetched,
     })
 }
@@ -645,6 +724,139 @@ mod tests {
             bytes.extend_from_slice(&data);
         }
         (bytes, names)
+    }
+
+    /// A small GGUF: the given u32 entries after the architecture, and f32 tensors of 10 values
+    /// filled with their marker byte.
+    fn tiny_gguf(arch: &str, entries: &[(&str, u32)], tensors: &[(&str, u8)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u64 + 1).to_le_bytes());
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, arch);
+        for (key, value) in entries {
+            put_u32_entry(&mut bytes, key, *value);
+        }
+        for (index, (name, _)) in tensors.iter().enumerate() {
+            string(&mut bytes, name);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&10u64.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(index as u64 * 64).to_le_bytes());
+        }
+        bytes.resize(align_to(bytes.len() as u64, 32) as usize, 0);
+        for (index, (_, marker)) in tensors.iter().enumerate() {
+            let mut data = vec![*marker; 40];
+            if index + 1 < tensors.len() {
+                data.resize(64, 0);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_parts_of_a_split_model_are_named_from_the_first() {
+        assert_eq!(
+            split_parts("https://h/m/Q4/Model-UD-Q4_K_M-00001-of-00002.gguf"),
+            [
+                "https://h/m/Q4/Model-UD-Q4_K_M-00001-of-00002.gguf",
+                "https://h/m/Q4/Model-UD-Q4_K_M-00002-of-00002.gguf"
+            ]
+        );
+        assert_eq!(split_parts("/m/model.gguf"), ["/m/model.gguf"]);
+        assert_eq!(
+            split_parts("/m/a-00001-of-00001.gguf"),
+            ["/m/a-00001-of-00001.gguf"]
+        );
+    }
+
+    #[test]
+    fn a_split_model_gives_one_stage_file_with_the_ngram_table_first() {
+        // the trunk has 2 layers and one MTP block after it; the second file is the n-gram table
+        let dir = std::env::temp_dir().join(format!("bitty-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let split = [
+            ("split.no", 0),
+            ("split.count", 2),
+            ("split.tensors.count", 9),
+        ];
+        let mut first_entries = vec![
+            ("qwen4exp.block_count", 3),
+            ("qwen4exp.nextn_predict_layers", 1),
+        ];
+        first_entries.extend(split);
+        let first = tiny_gguf(
+            "qwen4exp",
+            &first_entries,
+            &[
+                ("token_embd.weight", 1),
+                ("blk.0.attn_q.weight", 2),
+                ("blk.1.ple_key.weight", 3),
+                ("blk.1.attn_q.weight", 4),
+                ("blk.2.nextn.eh_proj.weight", 5),
+                ("output_hc_norm.weight", 6),
+                ("output.weight", 7),
+            ],
+        );
+        let second = tiny_gguf(
+            "qwen4exp",
+            &[
+                ("split.no", 1),
+                ("split.count", 2),
+                ("split.tensors.count", 9),
+            ],
+            &[("per_layer_token_embd.weight", 8)],
+        );
+        let paths = split_parts(&dir.join("m-00001-of-00002.gguf").to_string_lossy());
+        std::fs::write(&paths[0], &first).unwrap();
+        std::fs::write(&paths[1], &second).unwrap();
+        let parts: Vec<FileSource> = paths.iter().map(FileSource::new).collect();
+        let sources: Vec<&dyn ByteSource> = parts.iter().map(|p| p as &dyn ByteSource).collect();
+
+        let cut = |start, end| {
+            let dest = dir.join(format!("stage-{start}-{end}.gguf"));
+            write_stage_file_from(&sources, start, end, &dest).unwrap();
+            let bytes = std::fs::read(&dest).unwrap();
+            let layout = parse_gguf_prefix(&bytes, bytes.len() as u64).unwrap();
+            assert!(layout
+                .header
+                .metadata
+                .keys()
+                .all(|key| !key.starts_with("split.")));
+            layout
+                .header
+                .tensors
+                .iter()
+                .map(|tensor| {
+                    let at = (layout.data_start + tensor.offset) as usize;
+                    (tensor.name.clone(), bytes[at])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            cut(0, 1),
+            [
+                ("token_embd.weight".to_string(), 1),
+                ("blk.0.attn_q.weight".into(), 2),
+                ("per_layer_token_embd.weight".into(), 8),
+            ]
+        );
+        // two trunk layers, so the MTP block and the head go with the stage that ends at 2
+        assert_eq!(
+            cut(1, 2),
+            [
+                ("blk.1.ple_key.weight".to_string(), 3),
+                ("blk.1.attn_q.weight".into(), 4),
+                ("blk.2.nextn.eh_proj.weight".into(), 5),
+                ("output_hc_norm.weight".into(), 6),
+                ("output.weight".into(), 7),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn build(

@@ -86,6 +86,8 @@ pub struct GgufLayout {
     /// Byte range of the raw key/value section.
     pub metadata_start: u64,
     pub metadata_end: u64,
+    /// Every key/value entry in file order: its key and its byte range.
+    pub entries: Vec<(String, u64, u64)>,
     /// File offset the tensor offsets are relative to.
     pub data_start: u64,
 }
@@ -103,9 +105,11 @@ pub fn parse_gguf_prefix(bytes: &[u8], file_len: u64) -> Result<GgufLayout, Gguf
     let metadata_count = reader.read_u64()?;
     let metadata_start = reader.offset() as u64;
     let mut metadata = HashMap::new();
+    let mut entries = Vec::new();
     let mut alignment = 32_u64;
 
     for _ in 0..metadata_count {
+        let entry_start = reader.offset() as u64;
         let key = reader.read_string()?;
         let value_type = reader.read_u32()?;
         let value = reader.read_metadata_value(value_type)?;
@@ -116,6 +120,7 @@ pub fn parse_gguf_prefix(bytes: &[u8], file_len: u64) -> Result<GgufLayout, Gguf
                 _ => alignment,
             };
         }
+        entries.push((key.clone(), entry_start, reader.offset() as u64));
         metadata.insert(key, value);
     }
     let metadata_end = reader.offset() as u64;
@@ -163,6 +168,7 @@ pub fn parse_gguf_prefix(bytes: &[u8], file_len: u64) -> Result<GgufLayout, Gguf
         metadata_count,
         metadata_start,
         metadata_end,
+        entries,
         data_start,
     })
 }

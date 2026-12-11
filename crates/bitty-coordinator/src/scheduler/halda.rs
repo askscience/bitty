@@ -16,6 +16,9 @@ pub struct SchedulerConfig {
     /// weights against the model file (`Q2` about 0.55 for Qwen3.5-35B). Empty: every node
     /// loads the layers of the model file as they are.
     pub low_quantizations: Vec<(Quantization, f64)>,
+    /// The fewest layers the first range can have: it must hold every layer that reads the
+    /// token ids (the n-gram layer of Qwen4 is layer 1).
+    pub first_stage_layers: u32,
 }
 
 impl Default for SchedulerConfig {
@@ -25,6 +28,7 @@ impl Default for SchedulerConfig {
             critical_quantization: Quantization::Fp16,
             stage_overhead_bytes: bitty_protocol::stage_overhead_bytes(),
             low_quantizations: Vec::new(),
+            first_stage_layers: 1,
         }
     }
 }
@@ -278,14 +282,21 @@ impl Halda {
             let remaining_layers = total_layers - cursor;
             let score_share = score(index) / total_score;
             let target_len = ((layers.len() as f64) * score_share).round() as u32;
+            let floor = if index == 0 {
+                self.config.first_stage_layers.clamp(1, total_layers)
+            } else {
+                1
+            };
             let mut len = target_len
-                .max(1)
-                .min(node.max_layers.max(1))
+                .max(floor)
+                .min(node.max_layers.max(floor))
                 .min(remaining_layers);
             if remaining_layers > remaining_nodes as u32 {
-                len = len.min(remaining_layers.saturating_sub((remaining_nodes - 1) as u32));
+                len = len
+                    .min(remaining_layers.saturating_sub((remaining_nodes - 1) as u32))
+                    .max(floor);
             }
-            while len > 1 && !fits(index, cursor, len) {
+            while len > floor && !fits(index, cursor, len) {
                 len -= 1;
             }
             lens.push(len);
@@ -345,6 +356,12 @@ impl Halda {
                 .find(|node| &node.node_id == node_id)
                 .ok_or_else(|| HaldaError::InvalidAssignment(format!("node {node_id} is gone")))?;
             let len = end.saturating_sub(*start);
+            if *start == 0 && len < self.config.first_stage_layers {
+                return Err(HaldaError::InvalidAssignment(format!(
+                    "the first range must hold {} layers",
+                    self.config.first_stage_layers
+                )));
+            }
             if !node.layer_eligible || len > node.max_layers {
                 return Err(HaldaError::InvalidAssignment(format!(
                     "node {node_id} no longer takes {len} layers"
@@ -896,6 +913,34 @@ mod tests {
         let after_refusal = vec![cpu_node(0, 32, 24), refused];
         let err = halda.keep(&ranges, &after_refusal, &layers).unwrap_err();
         assert!(err.to_string().contains("memory"), "{err}");
+    }
+
+    #[test]
+    fn the_first_range_holds_the_layers_that_read_the_tokens() {
+        // a slow first node would get one layer; the n-gram layer of Qwen4 is layer 1
+        let mut first = linked(cpu_node(0, 32, 28), 0.0);
+        first.cpu_tflops = 0.1;
+        let mut fast = linked(cpu_node(1, 64, 60), 0.0);
+        fast.cpu_tflops = 20.0;
+        let config = |first_stage_layers| SchedulerConfig {
+            first_stage_layers,
+            ..SchedulerConfig::default()
+        };
+        let plan = Halda::new(config(2))
+            .assign(&[first.clone(), fast.clone()], &layers(40))
+            .unwrap();
+        let first_range = plan
+            .iter()
+            .find(|assignment| assignment.range.start_layer == 0)
+            .unwrap();
+        assert!(first_range.range.end_layer_exclusive >= 2, "{plan:?}");
+        let ranges = vec![
+            (first.node_id.clone(), 0, 1, Quantization::Q4),
+            (fast.node_id.clone(), 1, 40, Quantization::Q4),
+        ];
+        assert!(Halda::new(config(2))
+            .keep(&ranges, &[first, fast], &layers(40))
+            .is_err());
     }
 
     #[test]

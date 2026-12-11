@@ -232,7 +232,7 @@ run_install() {
     say "Next:"
     say "  first machine:   bitty share home        (prints the invite)"
     say "  other machines:  bitty connect 'INVITE' --name home"
-    say "  then, anywhere:  bitty run qwen3.5-35b-a3b \"hello\""
+    say "  then, anywhere:  bitty run qwen4-35b-a3b \"hello\""
 }
 
 # What the timer runs. Quiet unless something happens: its output is the update log.

@@ -516,6 +516,13 @@ impl StageExecutor {
     ) -> Option<(PathBuf, Vec<(u32, String)>)> {
         let (start, end) = (range.start_layer, range.end_layer_exclusive);
         let layer_count = self.metadata.layer_count;
+        if self.metadata.architecture == "qwen4exp" && std::env::var_os("BITTY_GPU_QWEN4").is_none()
+        {
+            // On the Vulkan engine Qwen4 was slower than the processor on an RX 5500M, and a
+            // prompt with layers on the card lost the device (2026-12-11): the processor does
+            // it until that is understood. `BITTY_GPU_QWEN4=1` tries the card anyway.
+            return None;
+        }
         let gpu = probe_gpu_engine().filter(|gpu| gpu.usable(gpu_mode()))?;
         // A node that fetches its stages was opened on the vocabulary file, which names no
         // weights: the sizes are in the stage file itself.
@@ -626,7 +633,9 @@ impl LayerExecutor for StageExecutor {
                 .await;
         }
 
-        let hidden_size = self.metadata.hidden_size as usize;
+        // the width of the hidden state between stages: with hyper-connections several copies of
+        // the model width
+        let hidden_size = (self.metadata.activation_bytes / 2) as usize;
         self.blocking(move |this, engine| {
             let mut activation = activation;
             let first = range.start_layer == 0;
