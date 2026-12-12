@@ -83,6 +83,15 @@ message ActivationTensor {
   // How the hidden states of this request go from stage to stage: "q8" or "q4" in blocks of
   // 32 values, "f16", or empty for what each stage is set to. Every stage answers the same way.
   string wire = 13;
+  // The token ids the rows of the payload stand for. The first stage sets them and every stage
+  // hands them on: the MTP head of the last stage reads them.
+  repeated uint32 tokens = 14;
+  // How many tokens the leader wants the MTP head of the last stage to guess after this pass.
+  uint32 mtp_want = 15;
+  // The answer of the last stage: the guesses of its MTP head, best first, with their
+  // probabilities.
+  repeated uint32 mtp_tokens = 16;
+  repeated float mtp_probs = 17;
 }
 
 message TokenOutput {

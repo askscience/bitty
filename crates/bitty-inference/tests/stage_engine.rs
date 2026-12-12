@@ -315,6 +315,7 @@ fn a_stopped_guess_leaves_no_trace() {
             top_logits: 0,
             rollback: 4,
             round_f16: false,
+            mtp: false,
         })
         .unwrap()
     };
@@ -407,4 +408,98 @@ fn a_stopped_guess_leaves_no_trace() {
         .unwrap()
         .unwrap();
     first.decode_tokens(2, at + 2, &[next], false).unwrap();
+}
+
+/// A final stage with an MTP head answers with its guesses after the logits, in each of the
+/// three answers it gives. `BITTY_TEST_MTP_STAGE`: a final stage file of a model with an MTP
+/// head (`bitty pull MODEL --layers N-1..N`); the hidden states are made up, so only the shape
+/// of the answer is checked.
+#[test]
+fn a_final_stage_with_a_head_sends_its_guesses() {
+    use bitty_inference::stage_process::{StageOutput, StageProcess, StageProcessConfig};
+    let (Some(engine), Some(model)) = (
+        std::env::var_os("BITTY_STAGE_BIN"),
+        std::env::var_os("BITTY_TEST_MTP_STAGE"),
+    ) else {
+        eprintln!("skipped: set BITTY_STAGE_BIN and BITTY_TEST_MTP_STAGE");
+        return;
+    };
+    let metadata = bitty_model::ModelMetadata::from_gguf_path(&model).unwrap();
+    let layers = metadata.layer_count;
+    let stage_start = bitty_model::parse_gguf_file(&model)
+        .unwrap()
+        .tensors
+        .iter()
+        .filter_map(|tensor| bitty_model::layer_id_from_tensor_name(&tensor.name))
+        .min()
+        .unwrap();
+    for top_logits in [0u32, 40] {
+        let mut stage = StageProcess::spawn(&StageProcessConfig {
+            engine: engine.clone().into(),
+            model: model.clone().into(),
+            start_layer: stage_start,
+            end_layer_exclusive: layers,
+            threads: 4,
+            gpu_layers: 0,
+            context: 1024,
+            sessions: 2,
+            top_logits,
+            rollback: 4,
+            round_f16: false,
+            mtp: true,
+        })
+        .unwrap();
+        let width = (metadata.activation_bytes / 2) as usize;
+        let vocab = stage.info().vocab_size as usize;
+        let made_up = |tokens: usize, seed: u32| -> Vec<u8> {
+            (0..tokens * width)
+                .map(|i| {
+                    (((i as u32).wrapping_mul(2654435761) ^ seed) % 2000) as f32 / 1000.0 - 1.0
+                })
+                .flat_map(|value| (value * 0.1).to_le_bytes())
+                .collect()
+        };
+        // the prompt, then one token, then one token and two guesses with every row
+        let ids = [9707u32, 11, 1879, 0];
+        stage.with_tokens(ids.to_vec(), 3);
+        let prompt = stage.decode_hidden(1, 0, 4, &made_up(4, 1), false).unwrap();
+        let guesses = stage.take_guesses();
+        assert!(guesses.len() <= 3, "{guesses:?}");
+        assert!(guesses
+            .iter()
+            .all(|(token, p)| (*token as usize) < vocab && *p >= 0.2 && *p <= 1.0));
+        match prompt {
+            StageOutput::Logits(values) => assert_eq!(values.len(), vocab),
+            StageOutput::TopLogits(pairs) => assert_eq!(pairs.len(), 40 * 8),
+            other => panic!("unexpected answer {other:?}"),
+        }
+        stage.with_tokens(vec![1879], 3);
+        stage.decode_hidden(1, 4, 1, &made_up(1, 2), false).unwrap();
+        assert!(stage.take_guesses().len() <= 3);
+        if top_logits > 0 {
+            stage.with_tokens(vec![13, 279, 3974], 2);
+            match stage.decode_hidden(1, 5, 3, &made_up(3, 3), true).unwrap() {
+                StageOutput::TopLogitRows(rows) => assert_eq!(
+                    bitty_inference::sampling::decode_top_logit_rows(&rows)
+                        .unwrap()
+                        .len(),
+                    3
+                ),
+                other => panic!("unexpected answer {other:?}"),
+            }
+            assert!(stage.take_guesses().len() <= 2);
+        }
+        // without the ids the answer is the one of before
+        stage
+            .decode_hidden(
+                1,
+                if top_logits > 0 { 8 } else { 5 },
+                1,
+                &made_up(1, 4),
+                false,
+            )
+            .unwrap();
+        assert!(stage.take_guesses().is_empty());
+        eprintln!("top_logits {top_logits}: answers with guesses read");
+    }
 }

@@ -33,7 +33,7 @@ process load and run only a layer range.
   residual, 4 streams of 2048 values (`llama_model_n_embd_out`, 8192 per token);
   the n-gram table (`per_layer_token_embd`, the second file of the model) and its
   layer must be in the first stage, which has the token ids; the MTP block goes
-  with the last stage. A stage with only recurrent or only attention layers
+  with the last stage, and so do the token embeddings, which the head reads. A stage with only recurrent or only attention layers
   builds no inputs for the kind it lacks.
 
 ## Build and check
@@ -307,6 +307,26 @@ file per model file and vocabulary size.
 
 The guesses go through the same check as the ones of the draft model, which is
 asked only when the text has none. A pass with no match is a plain pass.
+
+## Guesses from the MTP head
+
+Qwen4 has an MTP block: given the model's last state at a position and the token
+there, it predicts the token after. `bitty-stage --mtp` on the final stage loads
+it into a second context (`LLAMA_CONTEXT_TYPE_MTP`) when the file holds it and
+the token embeddings. When a decode carries the token ids of its rows (op flag
+`0x400`, the wanted count in bits 16..23; a later stage gets the ids after the
+hidden states), the head takes the same tokens with the states of the rows
+before them, then guesses from the most likely token of the last row the request
+got right, as many tokens as asked while each is at least 20% likely
+(`--mtp-p-min`). The guesses follow the answer: a u32 count, then (u32 id, f32
+probability) pairs.
+
+The ids travel with the hidden states from stage to stage (4 bytes a token), the
+guesses come back to the leader with the logits. The leader sends them in the
+next pass when the token it chose is the one the head started from, and when
+the text offers no longer guess. With the whole Qwen4 on one machine and 3
+guesses, 64 tokens took 21 passes instead of 64, with 45 of 60 guesses kept.
+`BITTY_MTP_GUESSES` on the leader sets the count (3, 0 off).
 
 How many guesses go in a pass is chosen by speed. With `k` guesses that are each
 right with chance `p` a pass gives `(1 - p^(k+1)) / (1 - p)` tokens on average,

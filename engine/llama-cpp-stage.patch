@@ -350,14 +350,14 @@ index 0000000..05d762d
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/examples/stage-server/stage-server.cpp b/examples/stage-server/stage-server.cpp
 new file mode 100644
-index 0000000..ed9c2e0
+index 0000000..9ebd79f
 --- /dev/null
 +++ b/examples/stage-server/stage-server.cpp
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,915 @@
 +// Stage server: serves one layer range of the model to a parent process over stdin/stdout.
 +//
 +//   bitty-stage -m model.gguf --start 8 --end 16 [-t threads] [--ctx 4096] [--sessions 4] [--batch 512]
-+//               [--top-logits N] [--rollback N] [--round-f16]
++//               [--top-logits N] [--rollback N] [--round-f16] [--mtp]
 +//   bitty-stage -m model.gguf --vocab-only
 +//   bitty-stage --list-devices
 +//
@@ -393,6 +393,13 @@ index 0000000..ed9c2e0
 +//        A `pos` before the end of the session takes the session back to `pos` first. This
 +//        works for the tokens of the last request but its first one, up to --rollback N of
 +//        them, or to the position of the last MARK.
++//        With the flag 0x400 in `op` the payload of DECODE_HIDDEN is followed by the n_tokens u32
++//        token ids the hidden states stand for (DECODE_TOKENS has them already), and the answer
++//        of the final stage ends with the guesses of its MTP head: u32 count, then count pairs of
++//        u32 token id and f32 probability. Bits 16..23 of `op` say how many are wanted. The head
++//        guesses from the most likely token of the request, after the guesses of the request that
++//        the stage's own logits confirm. A stage without an MTP head (no --mtp, or a stage file
++//        without the head or the token table) answers count 0.
 +//   3 END            drops the session state
 +//   4 PING           answers kind NONE
 +//   5 TOKEN_TEXT     payload = token ids, answers kind BYTES with their UTF-8 text
@@ -412,6 +419,7 @@ index 0000000..ed9c2e0
 +//                    it was in time.
 +
 +#include "llama.h"
++#include "gguf.h"
 +
 +#include <algorithm>
 +#include <cerrno>
@@ -470,7 +478,7 @@ index 0000000..ed9c2e0
 +static bool guess_stopped(void *) { return guess_running && stdin_has_data(); }
 +
 +enum : uint32_t { OP_DECODE_TOKENS = 1, OP_DECODE_HIDDEN = 2, OP_END = 3, OP_PING = 4, OP_TOKEN_TEXT = 5, OP_TOKENIZE = 6, OP_CHAT_PROMPT = 7, OP_EOG_TOKENS = 8, OP_MARK = 9, OP_ABORT = 10 };
-+enum : uint32_t { OP_MASK = 0xff, OP_FLAG_ROWS = 0x100, OP_FLAG_GUESS = 0x200 };
++enum : uint32_t { OP_MASK = 0xff, OP_FLAG_ROWS = 0x100, OP_FLAG_GUESS = 0x200, OP_FLAG_TOKENS = 0x400 };
 +enum : uint32_t { KIND_NONE = 0, KIND_HIDDEN = 1, KIND_LOGITS = 2, KIND_BYTES = 3, KIND_TOKENS = 4, KIND_TOP_LOGITS = 5, KIND_TOP_ROWS = 6 };
 +
 +static const uint32_t PROTOCOL_VERSION = 1;
@@ -523,6 +531,13 @@ index 0000000..ed9c2e0
 +    bool                 marked   = false;
 +    uint32_t             mark_pos = 0;
 +    std::vector<uint8_t> mark;
++    // MTP head of the final stage: the h_nextn rows of the last decode, for the positions
++    // [h_pos0, h_pos0 + rows), and the row of h_pos0 - 1. The head at position p reads the row of
++    // p - 1 and the token at p. mtp_ok: the head's cache follows the session.
++    std::vector<float> h_rows;
++    std::vector<float> h_before;
++    uint32_t           h_pos0 = 0;
++    bool               mtp_ok = false;
 +};
 +
 +struct server {
@@ -537,6 +552,11 @@ index 0000000..ed9c2e0
 +    int  rollback   = 0; // tokens of the last request a session can take back
 +    bool first = false, last = false;
 +
++    // the MTP head of the final stage, in a context of its own on the same weights
++    llama_context *   dft       = nullptr;
++    llama_batch_ext * dft_batch = nullptr;
++    float             mtp_p_min = 0.2f; // guessing stops below this probability
++
 +    std::map<uint64_t, session> sessions;
 +    uint64_t                    clock = 0;
 +
@@ -544,7 +564,108 @@ index 0000000..ed9c2e0
 +        auto it = sessions.find(id);
 +        if (it == sessions.end()) return;
 +        llama_memory_seq_rm(llama_get_memory(ctx), it->second.seq, -1, -1);
++        if (dft) llama_memory_seq_rm(llama_get_memory(dft), it->second.seq, -1, -1);
 +        sessions.erase(it);
++    }
++
++    // The MTP head after a decode of n tokens from position q: its cache takes the same tokens,
++    // then it guesses up to `want` tokens. `hn` holds the h_nextn row of every token, `logits` the
++    // logits of every token when `rows`, else of the last one.
++    void mtp_step(session & s, uint32_t q, const llama_token * tokens, int n, const std::vector<float> & hn,
++                  const float * logits, bool rows, int want, std::vector<uint8_t> & guesses) {
++        const size_t E = (size_t) n_embd;
++        if ((size_t) n * E != hn.size()) {
++            s.mtp_ok = false;
++            return;
++        }
++        // the row of position q - 1
++        std::vector<float> prev;
++        if (q == 0) {
++            prev.assign(E, 0.0f);
++        } else if (s.mtp_ok && q - 1 >= s.h_pos0 && (size_t) (q - 1 - s.h_pos0) < s.h_rows.size() / E) {
++            prev.assign(s.h_rows.begin() + (q - 1 - s.h_pos0) * E, s.h_rows.begin() + (q - s.h_pos0) * E);
++        } else if (s.mtp_ok && q == s.h_pos0 && s.h_before.size() == E) {
++            prev = s.h_before;
++        } else {
++            // the row before this request is gone (a new request on a cached prefix, a rollback
++            // further back): the head takes the first token without it, as at the start
++            prev.assign(E, 0.0f);
++        }
++
++        llama_memory_t mem = llama_get_memory(dft);
++        llama_memory_seq_rm(mem, s.seq, (llama_pos) q, -1);
++        for (int off = 0; off < n; off += n_batch) {
++            const int m = std::min(n_batch, n - off);
++            llama_batch_ext_clear(dft_batch);
++            for (int i = 0; i < m; ++i) {
++                const int       k   = off + i;
++                const llama_pos pos = (llama_pos) q + k;
++                const int32_t   idx = llama_batch_ext_add_token(dft_batch, s.seq, tokens[k]);
++                const float *   row = k == 0 ? prev.data() : hn.data() + (size_t) (k - 1) * E;
++                if (idx < 0 || !llama_batch_ext_set_pos(dft_batch, idx, &pos) ||
++                    !llama_batch_ext_set_embd_state(dft_batch, idx, { row, 1, E })) {
++                    s.mtp_ok = false;
++                    return;
++                }
++            }
++            if (llama_process(dft, LLAMA_PROCESS_TYPE_DECODE, dft_batch) != 0) {
++                fprintf(stderr, "bitty-stage: the MTP head failed to take the tokens\n");
++                s.mtp_ok = false;
++                return;
++            }
++        }
++        s.h_before = std::move(prev);
++        s.h_rows   = hn;
++        s.h_pos0   = q;
++        s.mtp_ok   = true;
++        if (want <= 0) return;
++
++        auto argmax = [&](const float * l) {
++            int best = 0;
++            for (int t = 1; t < n_vocab; ++t) if (l[t] > l[best]) best = t;
++            return best;
++        };
++        // the guesses of the request that the logits confirm: the leader keeps them, when it
++        // chooses the most likely token
++        int a = n - 1;
++        if (rows) {
++            a = 0;
++            while (a < n - 1 && argmax(logits + (size_t) a * n_vocab) == tokens[a + 1]) ++a;
++        }
++        llama_token     id    = argmax(rows ? logits + (size_t) a * n_vocab : logits);
++        llama_pos       pos   = (llama_pos) q + a + 1;
++        std::vector<float> state(hn.begin() + (size_t) a * E, hn.begin() + (size_t) (a + 1) * E);
++        llama_memory_seq_rm(mem, s.seq, pos, -1);
++        uint32_t count = 0;
++        const size_t at = guesses.size();
++        guesses.resize(at + 4);
++        for (int i = 0; i < want; ++i) {
++            llama_batch_ext_clear(dft_batch);
++            const int32_t idx = llama_batch_ext_add_token(dft_batch, s.seq, id);
++            if (idx < 0 || !llama_batch_ext_set_pos(dft_batch, idx, &pos) ||
++                !llama_batch_ext_set_embd_state(dft_batch, idx, { state.data(), 1, E }) ||
++                !llama_batch_ext_set_output_logits(dft_batch, idx, true) ||
++                llama_process(dft, LLAMA_PROCESS_TYPE_DECODE, dft_batch) != 0) {
++                break;
++            }
++            const float * l = llama_get_logits_ith(dft, idx);
++            const float * h = llama_get_embeddings_nextn_ith(dft, idx);
++            if (!l || !h) break;
++            const int best = argmax(l);
++            double sum = 0.0;
++            for (int t = 0; t < n_vocab; ++t) sum += std::exp((double) l[t] - l[best]);
++            const float p = (float) (1.0 / sum);
++            if (p < mtp_p_min) break;
++            const uint32_t token = (uint32_t) best;
++            guesses.resize(guesses.size() + 8);
++            memcpy(guesses.data() + guesses.size() - 8, &token, 4);
++            memcpy(guesses.data() + guesses.size() - 4, &p, 4);
++            ++count;
++            id = best;
++            state.assign(h, h + E);
++            ++pos;
++        }
++        memcpy(guesses.data() + at, &count, 4);
 +    }
 +
 +    bool mark(session & s) {
@@ -629,8 +750,10 @@ index 0000000..ed9c2e0
 +
 +    // runs n tokens of one session; out receives the hidden states, or the logits of the last
 +    // token, or with `rows` those of every token
-+    bool decode(session & s, const llama_token * tokens, const float * hidden, int n, bool rows, std::vector<float> & out, std::string & err, bool & stopped) {
++    bool decode(session & s, const llama_token * tokens, const float * hidden, int n, bool rows, std::vector<float> & out, std::string & err, bool & stopped,
++                std::vector<float> * h_out = nullptr) {
 +        stopped = false;
++        if (h_out) h_out->clear();
 +        if ((int64_t) s.next_pos + n > n_ctx_seq) {
 +            err = "session would exceed the stage context of " + std::to_string(n_ctx_seq) + " tokens";
 +            return false;
@@ -682,6 +805,15 @@ index 0000000..ed9c2e0
 +                err = "llama_decode failed with code " + std::to_string(rc);
 +                return false;
 +            }
++            if (h_out) {
++                // the rows the MTP head reads: every token of the chunk
++                const float * hn = llama_get_embeddings_nextn(ctx);
++                if (hn) {
++                    h_out->insert(h_out->end(), hn, hn + (size_t) m * n_embd);
++                } else {
++                    h_out = nullptr;
++                }
++            }
 +            if (!last) {
 +                const float * h = llama_get_embeddings(ctx);
 +                if (!h) {
@@ -720,6 +852,7 @@ index 0000000..ed9c2e0
 +    bool        vocab_only = false;
 +    bool        list_devices = false;
 +    bool        round_f16 = false;
++    bool        mtp = false;
 +
 +    for (int i = 1; i < argc; ++i) {
 +        const std::string a = argv[i];
@@ -729,6 +862,10 @@ index 0000000..ed9c2e0
 +        }
 +        if (a == "--round-f16") {
 +            round_f16 = true;
++            continue;
++        }
++        if (a == "--mtp") {
++            mtp = true;
 +            continue;
 +        }
 +        if (a == "--vocab-only") {
@@ -749,6 +886,7 @@ index 0000000..ed9c2e0
 +        else if (a == "--batch")    srv.n_batch    = atoi(argv[++i]);
 +        else if (a == "--top-logits") srv.top_logits = atoi(argv[++i]);
 +        else if (a == "--rollback") srv.rollback   = atoi(argv[++i]);
++        else if (a == "--mtp-p-min") srv.mtp_p_min = (float) atof(argv[++i]);
 +        else {
 +            fprintf(stderr, "unknown argument %s\n", a.c_str());
 +            return 2;
@@ -795,6 +933,25 @@ index 0000000..ed9c2e0
 +    mparams.stage_layer_end   = srv.end;
 +    mparams.stage_round_f16   = round_f16 && !vocab_only;
 +    mparams.vocab_only        = vocab_only;
++    if (mtp && !vocab_only) {
++        // the head needs its block and the token table, which a stage file may not have
++        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++        gguf_context * g = gguf_init_from_file(model_path.c_str(), gp);
++        bool has_head = false;
++        if (g) {
++            for (int64_t t = 0; t < gguf_get_n_tensors(g); ++t) {
++                const char * name = gguf_get_tensor_name(g, t);
++                has_head |= strstr(name, ".nextn.eh_proj.weight") != nullptr;
++            }
++            has_head &= gguf_find_tensor(g, "token_embd.weight") >= 0;
++            gguf_free(g);
++        }
++        if (!has_head) {
++            fprintf(stderr, "bitty-stage: no MTP head or token table in %s, guessing without it\n", model_path.c_str());
++        }
++        mtp = has_head;
++    }
++    mparams.load_mtp = mtp && !vocab_only;
 +    srv.model = llama_model_load_from_file(model_path.c_str(), mparams);
 +    if (!srv.model) {
 +        fprintf(stderr, "bitty-stage: failed to load %s\n", model_path.c_str());
@@ -827,6 +984,22 @@ index 0000000..ed9c2e0
 +        return 1;
 +    }
 +    llama_set_abort_callback(srv.ctx, guess_stopped, nullptr);
++
++    if (mtp && srv.last && llama_model_n_layer_nextn(srv.model) > 0) {
++        llama_context_params dparams = cparams;
++        dparams.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
++        dparams.n_rs_seq   = 0;
++        dparams.embeddings = false;
++        srv.dft = llama_init_from_model(srv.model, dparams);
++        if (srv.dft) {
++            llama_set_embeddings_nextn(srv.ctx, true, /*masked*/ false);
++            llama_set_embeddings_nextn(srv.dft, true, /*masked*/ true);
++            srv.dft_batch = llama_batch_ext_init(srv.dft);
++            fprintf(stderr, "bitty-stage: the MTP head guesses the next tokens\n");
++        } else {
++            fprintf(stderr, "bitty-stage: the MTP head has no context, guessing without it\n");
++        }
++    }
 +    }
 +
 +    {
@@ -845,9 +1018,11 @@ index 0000000..ed9c2e0
 +        uint32_t op, pos, n_tokens, len;
 +        uint64_t sid;
 +        memcpy(&op, head, 4);
-+        const bool rows  = (op & OP_FLAG_ROWS) != 0;
-+        const bool guess = (op & OP_FLAG_GUESS) != 0;
-+        op &= ~(uint32_t) (OP_FLAG_ROWS | OP_FLAG_GUESS);
++        const bool rows        = (op & OP_FLAG_ROWS) != 0;
++        const bool guess       = (op & OP_FLAG_GUESS) != 0;
++        const bool with_tokens = (op & OP_FLAG_TOKENS) != 0;
++        const int  want        = (int) ((op >> 16) & 0xff);
++        op &= OP_MASK;
 +        memcpy(&sid, head + 4, 8);
 +        memcpy(&pos, head + 12, 4);
 +        memcpy(&n_tokens, head + 16, 4);
@@ -872,8 +1047,9 @@ index 0000000..ed9c2e0
 +                    ok = respond_error(out_fd, "this process only serves the vocabulary");
 +                    break;
 +                }
-+                const size_t want      = is_tokens ? (size_t) n_tokens * 4 : (size_t) n_tokens * srv.n_embd * 4;
-+                if (n_tokens == 0 || len != want) {
++                const size_t ids_len   = with_tokens && !is_tokens ? (size_t) n_tokens * 4 : 0;
++                const size_t size_want = is_tokens ? (size_t) n_tokens * 4 : (size_t) n_tokens * srv.n_embd * 4 + ids_len;
++                if (n_tokens == 0 || len != size_want) {
 +                    ok = respond_error(out_fd, "payload size does not match n_tokens");
 +                    break;
 +                }
@@ -881,8 +1057,12 @@ index 0000000..ed9c2e0
 +                    ok = respond_error(out_fd, is_tokens ? "only the first stage takes tokens" : "the first stage takes tokens, not hidden states");
 +                    break;
 +                }
-+                if (is_tokens) {
-+                    const llama_token * t   = (const llama_token *) payload.data();
++                // the token ids the request stands for
++                const llama_token * ids = is_tokens ? (const llama_token *) payload.data()
++                                        : ids_len ? (const llama_token *) (payload.data() + (size_t) n_tokens * srv.n_embd * 4)
++                                        : nullptr;
++                if (ids) {
++                    const llama_token * t   = ids;
 +                    bool                bad = false;
 +                    for (uint32_t i = 0; i < n_tokens; ++i) bad |= t[i] < 0 || t[i] >= srv.n_vocab;
 +                    if (bad) {
@@ -902,10 +1082,14 @@ index 0000000..ed9c2e0
 +                }
 +                bool stopped  = false;
 +                guess_running = guess;
++                const uint32_t q = s->next_pos;
++                const bool use_mtp = srv.dft && srv.last;
++                std::vector<float> h_nextn;
 +                const bool done = srv.decode(*s,
 +                        is_tokens ? (const llama_token *) payload.data() : nullptr,
 +                        is_tokens ? nullptr : (const float *) payload.data(),
-+                        (int) n_tokens, rows && srv.last, result, err, stopped);
++                        (int) n_tokens, rows && srv.last, result, err, stopped,
++                        use_mtp ? &h_nextn : nullptr);
 +                guess_running = false;
 +                if (stopped && srv.restore(*s)) {
 +                    ok = respond(out_fd, 2, KIND_NONE, 0, nullptr, 0);
@@ -918,6 +1102,16 @@ index 0000000..ed9c2e0
 +                    break;
 +                }
 +                const uint32_t n_rows = rows && srv.last ? n_tokens : 1;
++                // the guesses of the MTP head go after the answer, when the caller sent the ids
++                std::vector<uint8_t> tail;
++                if (with_tokens && srv.last) {
++                    if (use_mtp && ids) {
++                        srv.mtp_step(*s, q, ids, (int) n_tokens, h_nextn, result.data(), rows, std::min(want, 16), tail);
++                    } else if (use_mtp) {
++                        s->mtp_ok = false;
++                    }
++                    if (tail.empty()) tail.assign(4, 0);
++                }
 +                if (srv.last && srv.top_logits > 0 && (rows || srv.top_logits < srv.n_vocab)) {
 +                    // choosing here keeps a megabyte of logits per token out of the pipe and
 +                    // out of the caller, whose thread has been asleep during the decode
@@ -948,9 +1142,17 @@ index 0000000..ed9c2e0
 +                        }
 +                        pairs = (uint32_t) keep;
 +                    }
++                    best.insert(best.end(), tail.begin(), tail.end());
 +                    ok = rows
 +                        ? respond(out_fd, 0, KIND_TOP_ROWS, n_rows, best.data(), best.size())
 +                        : respond(out_fd, 0, KIND_TOP_LOGITS, pairs, best.data(), best.size());
++                    break;
++                }
++                if (srv.last && !tail.empty()) {
++                    std::vector<uint8_t> all(result.size() * sizeof(float));
++                    memcpy(all.data(), result.data(), all.size());
++                    all.insert(all.end(), tail.begin(), tail.end());
++                    ok = respond(out_fd, 0, KIND_LOGITS, n_rows, all.data(), all.size());
 +                    break;
 +                }
 +                ok = srv.last
@@ -1303,10 +1505,10 @@ index 57d3a03..7f37443 100644
  
      return result;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 29950e3..bc9c524 100644
+index 29950e3..a9c32e9 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -184,21 +184,45 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -184,21 +184,49 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      const int trunk_flags = nf.trunk;
      const int mtp_flags   = nf.mtp;
  
@@ -1328,7 +1530,11 @@ index 29950e3..bc9c524 100644
 +        throw std::runtime_error("the stage that holds the PLE layer must start at layer 0");
 +    }
 +
-+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, need_tok_embd ? 0 : skip_flags);
++    // the MTP block of the last stage embeds its own tokens: there the table is optional, a stage file cut
++    // without it loads and runs without MTP
++    const bool mtp_wants_tok_embd = hparams.stage_end != 0 && hparams.stage_has_output() && ml.load_mtp;
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
++            need_tok_embd ? 0 : mtp_wants_tok_embd ? TENSOR_NOT_REQUIRED : skip_flags);
  
      // there is no output_norm: the final hyper-connection mixer carries it
      // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -1359,7 +1565,7 @@ index 29950e3..bc9c524 100644
          // the head ranges are what the gather indexes, so they set the minimum row count
          int64_t ple_rows = 0;
          for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
-@@ -476,36 +500,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -476,36 +504,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -1420,7 +1626,7 @@ index 29950e3..bc9c524 100644
          if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
              res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
              cb(res->t_layer_inp[il], "layer_inp", il);
-@@ -533,7 +573,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -533,7 +577,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
          }
  
@@ -1429,7 +1635,7 @@ index 29950e3..bc9c524 100644
              // everything below is per token, so drop the rows that produce no output
              cur = ggml_get_rows(ctx0, cur, inp_out_ids);
              attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
-@@ -560,9 +600,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -560,9 +604,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
  
          res_hc = build_cvec(res_hc, il);

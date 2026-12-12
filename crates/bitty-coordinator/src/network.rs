@@ -247,6 +247,32 @@ fn fixed_guess_count() -> Option<usize> {
         .and_then(|value| value.trim().parse::<usize>().ok())
 }
 
+/// How many tokens the MTP head of the final stage guesses for the next pass:
+/// `BITTY_MTP_GUESSES`, 3 unless set, 0 turns them off. The head stops early on a guess it is
+/// not sure of, so this is the most a pass checks.
+fn mtp_guess_count() -> u32 {
+    std::env::var("BITTY_MTP_GUESSES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(3)
+        .min(16)
+}
+
+/// The token a final stage takes as the model's choice in a row: the highest logit, the
+/// lowest id on a tie, as the engine chooses it.
+fn most_likely(row: &[(u32, f32)]) -> Option<u32> {
+    row.iter()
+        .copied()
+        .reduce(|best, next| {
+            if next.1 > best.1 || (next.1 == best.1 && next.0 < best.0) {
+                next
+            } else {
+                best
+            }
+        })
+        .map(|(token, _)| token)
+}
+
 /// When the guesses are found not worth their cost, a pass in this many still carries two,
 /// to see whether that has changed.
 const PROBE_EVERY_PASSES: u32 = 16;
@@ -1222,6 +1248,16 @@ impl NetworkCoordinator {
             request.wire.clone()
         };
         let (mut text_guessed, mut text_kept) = (0usize, 0usize);
+        // The MTP head of the final stage guesses the tokens after each pass, from the state
+        // the model ends in: the next pass checks them along with its token. They hold only
+        // when the token chosen is the one the head took for granted.
+        let mtp_want = if request.draft_tokens < 0 || pipeline {
+            0
+        } else {
+            mtp_guess_count()
+        };
+        let mut mtp_next: Vec<u32> = Vec::new();
+        let (mut mtp_guessed, mut mtp_kept) = (0usize, 0usize);
         let mut text_lookup = TextLookup::new();
         let mut request_guesses = RequestGuesses::default();
         // the times of the passes belong to this plan of the ring
@@ -1252,6 +1288,7 @@ impl NetworkCoordinator {
             let text_before_pass = text_tokens.len();
             let mut guesses = Vec::new();
             let mut guess_source = "";
+            let mtp_ready = std::mem::take(&mut mtp_next);
             if pending.len() == 1 && guess_mode != GuessCacheMode::Off {
                 let room = (max_new_tokens - produced).saturating_sub(1) as usize;
                 let mut count = {
@@ -1282,10 +1319,17 @@ impl NetworkCoordinator {
                         guess_source = "earlier answers";
                     }
                 }
-                // nothing is worth guessing past the end of the text
-                if let Some(end) = guesses.iter().position(|token| codec.is_end(*token)) {
-                    guesses.truncate(end + 1);
-                }
+            }
+            // the head's guesses unless the text offers more
+            if pending.len() == 1 && mtp_ready.len() > guesses.len() {
+                let room = (max_new_tokens - produced).saturating_sub(1) as usize;
+                guesses = mtp_ready;
+                guesses.truncate(take_back_limit.min(room));
+                guess_source = "the MTP head";
+            }
+            // nothing is worth guessing past the end of the text
+            if let Some(end) = guesses.iter().position(|token| codec.is_end(*token)) {
+                guesses.truncate(end + 1);
             }
             // The workers can only take back tokens of their last pass, and not its first
             // one: a guess goes with one certain token, not with the prompt.
@@ -1332,6 +1376,7 @@ impl NetworkCoordinator {
             );
             activation.every_row = !guesses.is_empty();
             activation.wire = wire.clone();
+            activation.mtp_want = mtp_want;
             if rewind {
                 activation.rewind_to = fed as u32;
             }
@@ -1497,6 +1542,15 @@ impl NetworkCoordinator {
                 ));
                 break;
             };
+            // the guesses the head made follow the most likely token of the first row whose
+            // guess the model would not have chosen, or of the last row
+            let head_row = rows
+                .iter()
+                .zip(&guesses)
+                .take_while(|(row, guess)| most_likely(row) == Some(**guess))
+                .count();
+            let head_token = rows.get(head_row).and_then(|row| most_likely(row));
+            let head_guesses = std::mem::take(&mut activation.mtp_tokens);
             if rows.len() != guesses.len() + 1 {
                 failure = Some(Status::internal(if guesses.is_empty() {
                     "the last worker returned the logits of the wrong number of tokens"
@@ -1563,12 +1617,18 @@ impl NetworkCoordinator {
                 first_pass_tokens = outputs.len();
             }
             fed += pending.len() + accepted;
+            if !done && accepted == head_row && head_token == text_tokens.last().copied() {
+                mtp_next = head_guesses;
+            }
             text_lookup.advance(text_tokens.len() - text_before_pass);
             rewind = accepted < guesses.len();
             guessed += guesses.len();
             kept += accepted;
             let checked = (accepted, guesses.len());
-            if guess_source != "the draft model" {
+            if guess_source == "the MTP head" {
+                mtp_guessed += guesses.len();
+                mtp_kept += accepted;
+            } else if guess_source != "the draft model" {
                 text_guessed += guesses.len();
                 text_kept += accepted;
                 // A pass with the last token stopped at the end, not at a wrong guess. The
@@ -1677,7 +1737,7 @@ impl NetworkCoordinator {
                 .collect();
             let in_hops = hop_micros.iter().sum::<u64>() as f64 / steps / 1000.0;
             println!(
-                "timing ({}): {} tokens in {:.1}s, {} passes, {} of {} draft tokens kept ({} of {} taken from text); ms per token after the first pass: {:.1}, of which workers {:.1} [{}]",
+                "timing ({}): {} tokens in {:.1}s, {} passes, {} of {} draft tokens kept ({} of {} taken from text, {} of {} from the MTP head); ms per token after the first pass: {:.1}, of which workers {:.1} [{}]",
                 if route.is_some() {
                     "worker to worker"
                 } else {
@@ -1690,6 +1750,8 @@ impl NetworkCoordinator {
                 guessed,
                 text_kept,
                 text_guessed,
+                mtp_kept,
+                mtp_guessed,
                 token_micros as f64 / steps / 1000.0,
                 in_hops,
                 hops.join(", ")

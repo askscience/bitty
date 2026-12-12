@@ -24,6 +24,9 @@ const OP_ABORT: u32 = 10;
 const OP_FLAG_ROWS: u32 = 0x100;
 /// Added to a decode op: the request is a guess, which the engine can be told to stop.
 const OP_FLAG_GUESS: u32 = 0x200;
+/// The payload carries the token ids of its rows, and the final stage answers with the guesses
+/// of its MTP head after the logits. Bits 16..23 of the op say how many guesses are wanted.
+const OP_FLAG_TOKENS: u32 = 0x400;
 /// The status of a guess that was stopped.
 const STATUS_STOPPED: u32 = 2;
 
@@ -119,6 +122,9 @@ pub struct StageProcessConfig {
     pub rollback: u32,
     /// Rounds the residual stream to f16 after every layer (`--round-f16`).
     pub round_f16: bool,
+    /// Lets the final stage guess the next tokens with the model's MTP head (`--mtp`), when its
+    /// file has one.
+    pub mtp: bool,
 }
 
 /// Output of one decode call.
@@ -145,6 +151,11 @@ pub struct StageProcess {
     info: StageInfo,
     /// The end of what the engine wrote for people, for the error when it dies.
     last_output: Arc<Mutex<Vec<u8>>>,
+    /// The token ids of the next decode and the guesses wanted from the MTP head, see
+    /// [`StageProcess::with_tokens`].
+    next_tokens: Option<(Vec<u32>, u32)>,
+    /// The guesses of the MTP head in the answer of the last decode.
+    guesses: Vec<(u32, f32)>,
 }
 
 /// The way into the engine, shared with the handles that stop a guess.
@@ -247,6 +258,9 @@ impl StageProcess {
         if config.round_f16 {
             command.arg("--round-f16");
         }
+        if config.mtp {
+            command.arg("--mtp");
+        }
         Self::start(command, &config.engine)
     }
 
@@ -339,6 +353,8 @@ impl StageProcess {
             stdout,
             info,
             last_output,
+            next_tokens: None,
+            guesses: Vec::new(),
         })
     }
 
@@ -381,6 +397,78 @@ impl StageProcess {
     ) -> Result<StageOutput, StageProcessError> {
         let op = OP_DECODE_HIDDEN | if every_row { OP_FLAG_ROWS } else { 0 };
         self.decode(op, session, position, tokens, hidden)
+    }
+
+    /// Sends the token ids of the rows with the next decode, so a final stage that has an MTP
+    /// head keeps it in step, and asks it for up to `want` guesses of the tokens that follow.
+    /// Every decode of a final stage should carry its ids, the prompt too, or the head guesses
+    /// from less context.
+    pub fn with_tokens(&mut self, tokens: Vec<u32>, want: u32) -> &mut Self {
+        self.next_tokens = Some((tokens, want.min(255)));
+        self
+    }
+
+    /// The guesses of the MTP head that came with the last decode, with their probability:
+    /// each one follows the most likely token of the last row the head took as right.
+    pub fn take_guesses(&mut self) -> Vec<(u32, f32)> {
+        std::mem::take(&mut self.guesses)
+    }
+
+    /// The op and payload of a decode, with the token ids when [`Self::with_tokens`] asked.
+    fn with_ids(&mut self, op: u32, tokens: u32, payload: &[u8]) -> (u32, Vec<u8>, bool) {
+        self.guesses.clear();
+        match self.next_tokens.take() {
+            Some((ids, want)) if ids.len() == tokens as usize => {
+                let mut payload = payload.to_vec();
+                if op & 0xff == OP_DECODE_HIDDEN {
+                    payload.extend(ids.iter().flat_map(|id| id.to_le_bytes()));
+                }
+                (op | OP_FLAG_TOKENS | (want << 16), payload, true)
+            }
+            _ => (op, payload.to_vec(), false),
+        }
+    }
+
+    /// Takes the guesses off the end of a final stage's answer.
+    fn split_guesses(
+        &mut self,
+        (kind, rows, mut bytes): (u32, u32, Vec<u8>),
+    ) -> Result<(u32, u32, Vec<u8>), StageProcessError> {
+        let main = match kind {
+            KIND_TOP_LOGITS => rows as usize * 8,
+            KIND_TOP_ROWS => {
+                let mut at = 0usize;
+                for _ in 0..rows {
+                    let count = bytes
+                        .get(at..at + 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                        .ok_or(StageProcessError::BadReply)?;
+                    at += 4 + count * 8;
+                }
+                at
+            }
+            KIND_LOGITS => rows as usize * self.info.vocab_size as usize * 4,
+            _ => return Ok((kind, rows, bytes)),
+        };
+        let tail = bytes.get(main..).ok_or(StageProcessError::BadReply)?;
+        let count = tail
+            .get(0..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .ok_or(StageProcessError::BadReply)?;
+        if tail.len() != 4 + count * 8 {
+            return Err(StageProcessError::BadReply);
+        }
+        self.guesses = tail[4..]
+            .chunks_exact(8)
+            .map(|pair| {
+                (
+                    u32::from_le_bytes(pair[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(pair[4..8].try_into().unwrap()),
+                )
+            })
+            .collect();
+        bytes.truncate(main);
+        Ok((kind, rows, bytes))
     }
 
     /// The handle that stops the guesses of this engine.
@@ -434,15 +522,16 @@ impl StageProcess {
         payload: &[u8],
         tag: u64,
     ) -> Result<Option<StageOutput>, StageProcessError> {
-        match self.exchange(
-            op | OP_FLAG_GUESS,
-            session,
-            position,
-            tokens,
-            payload,
-            Some(tag),
-        ) {
-            Ok(reply) => Self::output(reply, tokens).map(Some),
+        let (op, payload, with_ids) = self.with_ids(op | OP_FLAG_GUESS, tokens, payload);
+        match self.exchange(op, session, position, tokens, &payload, Some(tag)) {
+            Ok(reply) => {
+                let reply = if with_ids {
+                    self.split_guesses(reply)?
+                } else {
+                    reply
+                };
+                Self::output(reply, tokens).map(Some)
+            }
             Err(StageProcessError::Stopped) => Ok(None),
             Err(err) => Err(err),
         }
@@ -462,7 +551,13 @@ impl StageProcess {
         tokens: u32,
         payload: &[u8],
     ) -> Result<StageOutput, StageProcessError> {
-        let reply = self.call(op, session, position, tokens, payload)?;
+        let (op, payload, with_ids) = self.with_ids(op, tokens, payload);
+        let reply = self.call(op, session, position, tokens, &payload)?;
+        let reply = if with_ids {
+            self.split_guesses(reply)?
+        } else {
+            reply
+        };
         Self::output(reply, tokens)
     }
 

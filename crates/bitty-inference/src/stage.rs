@@ -72,6 +72,9 @@ pub struct StageOptions {
     /// 32 values with one f16 scale each. Not exact: the text can change with where the model
     /// is cut. Every stage reads every format whatever this says.
     pub wire: Wire,
+    /// The final stage guesses the next tokens with the model's MTP head (`BITTY_MTP`, on unless
+    /// 0), when its file has one: the leader checks them in the next pass.
+    pub mtp: bool,
 }
 
 /// How the hidden states go to the next stage.
@@ -127,6 +130,8 @@ impl StageOptions {
             Some("q2") => Wire::Q2,
             _ => Wire::Plain,
         };
+        // the final stage guesses the next tokens with the model's MTP head, when it has one
+        options.mtp = read("BITTY_MTP").is_none_or(|value| value != 0);
         options
     }
 }
@@ -161,6 +166,7 @@ impl Default for StageOptions {
             round_f16: false,
             wire_f16: false,
             wire: Wire::Plain,
+            mtp: false,
         }
     }
 }
@@ -572,6 +578,7 @@ impl StageExecutor {
                 top_logits: crate::sampling::top_logits_limit() as u32,
                 rollback: self.options.rollback,
                 round_f16: self.options.round_f16,
+                mtp: self.options.mtp && end == layer_count,
             })
         };
         if !self.options.gpu_auto {
@@ -894,15 +901,24 @@ impl LayerExecutor for StageExecutor {
                 }
             };
             let every_row = activation.every_row;
-
-            let process = engine.process.as_mut().expect("process started");
-            let tag = guess_tag(&activation.request_id, activation.token_position);
-            let result = if first {
-                let ids: Vec<u32> = activation
+            // the token ids of the rows travel with them to the final stage, for its MTP head
+            let ids: Vec<u32> = if first {
+                activation
                     .payload
                     .chunks_exact(4)
                     .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-                    .collect();
+                    .collect()
+            } else {
+                std::mem::take(&mut activation.tokens)
+            };
+            let last = range.end_layer_exclusive == layer_count;
+
+            let process = engine.process.as_mut().expect("process started");
+            if last && ids.len() == tokens {
+                process.with_tokens(ids.clone(), activation.mtp_want);
+            }
+            let tag = guess_tag(&activation.request_id, activation.token_position);
+            let result = if first {
                 if activation.guess {
                     process.guess_tokens(session_id, position, &ids, tag)
                 } else {
@@ -942,10 +958,26 @@ impl LayerExecutor for StageExecutor {
             if let Some(session) = engine.sessions.get_mut(&activation.request_id) {
                 session.next_position = position + tokens as u32;
             }
+            let (mtp_tokens, mtp_probs): (Vec<u32>, Vec<f32>) = if last {
+                engine
+                    .process
+                    .as_mut()
+                    .expect("process started")
+                    .take_guesses()
+                    .into_iter()
+                    .unzip()
+            } else {
+                Default::default()
+            };
+            let with_guesses = |mut output: ActivationTensor| {
+                output.mtp_tokens = mtp_tokens.clone();
+                output.mtp_probs = mtp_probs.clone();
+                output
+            };
 
             let (values, shape) = match output {
                 StageOutput::TopLogits(pairs) => {
-                    return Ok(ActivationTensor::new(
+                    return Ok(with_guesses(ActivationTensor::new(
                         activation.request_id,
                         activation.token_position,
                         range.start_layer,
@@ -953,10 +985,10 @@ impl LayerExecutor for StageExecutor {
                         vec![(pairs.len() / 8) as u32],
                         ActivationDType::TopLogits,
                         pairs,
-                    ));
+                    )));
                 }
                 StageOutput::TopLogitRows(rows) => {
-                    return Ok(ActivationTensor::new(
+                    return Ok(with_guesses(ActivationTensor::new(
                         activation.request_id,
                         activation.token_position,
                         range.start_layer,
@@ -964,7 +996,7 @@ impl LayerExecutor for StageExecutor {
                         vec![tokens as u32],
                         ActivationDType::TopLogitRows,
                         rows,
-                    ));
+                    )));
                 }
                 StageOutput::Hidden(values) => (values, vec![tokens as u32, hidden_size as u32]),
                 StageOutput::Logits(_) if every_row => {
@@ -981,6 +1013,7 @@ impl LayerExecutor for StageExecutor {
             let (rewind_to, every_row, guess) =
                 (activation.rewind_to, activation.every_row, activation.guess);
             let request_wire = activation.wire.clone();
+            let mtp_want = activation.mtp_want;
             // hidden states go to the next stage, logits of the whole vocabulary to the leader
             let hidden = shape.len() == 2;
             let rows_fit_blocks = shape
@@ -1028,7 +1061,11 @@ impl LayerExecutor for StageExecutor {
             output.every_row = every_row;
             output.guess = guess;
             output.wire = request_wire;
-            Ok(output)
+            if hidden {
+                output.tokens = ids;
+                output.mtp_want = mtp_want;
+            }
+            Ok(with_guesses(output))
         })
         .await
     }

@@ -314,12 +314,14 @@ pub struct StageFileReport {
 }
 
 /// Whether a tensor belongs to the stage `[start, end)` of a model with `layers` blocks.
+/// `last_needs_token_embd`: the final stage reads the token embeddings too, because the output
+/// layer is tied to them or an MTP head embeds its guesses with them.
 pub fn stage_holds_tensor(
     name: &str,
     start: u32,
     end: u32,
     layers: u32,
-    has_output_weight: bool,
+    last_needs_token_embd: bool,
 ) -> bool {
     if start >= end {
         return false;
@@ -335,7 +337,7 @@ pub fn stage_holds_tensor(
         };
     }
     if name == "token_embd.weight" {
-        return first || (last && !has_output_weight);
+        return first || (last && last_needs_token_embd);
     }
     if name.starts_with("per_layer_token_embd.") {
         return first;
@@ -517,6 +519,15 @@ pub fn write_stage_file_from(
             .iter()
             .any(|tensor| tensor.name == "output.weight")
     });
+    // an MTP head (the blocks past the layer count) embeds the tokens it guesses
+    let has_mtp = layouts.iter().any(|layout| {
+        layout
+            .header
+            .tensors
+            .iter()
+            .any(|tensor| block_of(&tensor.name).is_some_and(|block| block >= layers))
+    });
+    let last_needs_token_embd = !has_output_weight || has_mtp;
     // (file, tensor), in the order of the files and, within one, of the bytes
     let mut kept: Vec<(usize, &GgufTensorInfo)> = Vec::new();
     for (part, layout) in layouts.iter().enumerate() {
@@ -526,7 +537,7 @@ pub fn write_stage_file_from(
             .tensors
             .iter()
             .filter(|tensor| {
-                stage_holds_tensor(&tensor.name, start, end, layers, has_output_weight)
+                stage_holds_tensor(&tensor.name, start, end, layers, last_needs_token_embd)
             })
             .collect();
         of_part.sort_by_key(|tensor| tensor.offset);
@@ -845,11 +856,13 @@ mod tests {
                 ("per_layer_token_embd.weight".into(), 8),
             ]
         );
-        // two trunk layers, so the MTP block and the head go with the stage that ends at 2
+        // two trunk layers, so the MTP block and the head go with the stage that ends at 2,
+        // and the token embeddings the head needs with them
         assert_eq!(
             cut(1, 2),
             [
-                ("blk.1.ple_key.weight".to_string(), 3),
+                ("token_embd.weight".to_string(), 1),
+                ("blk.1.ple_key.weight".into(), 3),
                 ("blk.1.attn_q.weight".into(), 4),
                 ("blk.2.nextn.eh_proj.weight".into(), 5),
                 ("output_hc_norm.weight".into(), 6),

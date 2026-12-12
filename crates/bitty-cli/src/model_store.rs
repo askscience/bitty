@@ -361,6 +361,21 @@ fn pull_stage_of(
     Ok((dest, report))
 }
 
+/// A final stage file cut before the MTP head needed the token embeddings: it has the head
+/// and not them. Such a file runs, but its head cannot guess; it is cut again.
+fn stage_lacks_head_embeddings(path: &Path) -> bool {
+    bitty_model::parse_gguf_file(path).is_ok_and(|header| {
+        header
+            .tensors
+            .iter()
+            .any(|tensor| tensor.name.contains(".nextn."))
+            && !header
+                .tensors
+                .iter()
+                .any(|tensor| tensor.name == "token_embd.weight")
+    })
+}
+
 /// The layers `[start, end)` named by a stage file, whole or still coming.
 fn stage_range(name: &str) -> Option<(u32, u32)> {
     name.strip_suffix(".gguf")
@@ -399,7 +414,8 @@ fn wider_stage(
                 return None;
             }
             let (from, to) = stage_range(name)?;
-            (from <= start && end <= to).then_some((to - from, path))
+            (from <= start && end <= to && !stage_lacks_head_embeddings(&path))
+                .then_some((to - from, path))
         })
         .min()
         .map(|(_, path)| path)
@@ -449,7 +465,14 @@ pub fn ensure_stage_in(
     };
     let dest = stage_path(settings, &spec, start, end);
     if dest.is_file() {
-        return Ok(dest);
+        if !stage_lacks_head_embeddings(&dest) {
+            return Ok(dest);
+        }
+        eprintln!(
+            "bitty: layers {start}..{end} of {} lack the token embeddings of the MTP head: they are fetched again",
+            spec.id()
+        );
+        let _ = std::fs::remove_file(&dest);
     }
     eprintln!(
         "bitty: fetching layers {start}..{end} of {} from {}",

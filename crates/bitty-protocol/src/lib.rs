@@ -420,6 +420,18 @@ pub struct ActivationTensor {
     /// for what each stage is set to.
     #[serde(default)]
     pub wire: String,
+    /// The token ids the rows stand for: set by the first stage, handed on by every stage, read
+    /// by the MTP head of the last one.
+    #[serde(default)]
+    pub tokens: Vec<u32>,
+    /// How many tokens the MTP head of the last stage is asked to guess after this pass.
+    #[serde(default)]
+    pub mtp_want: u32,
+    /// The guesses of the MTP head in the answer of the last stage, best first.
+    #[serde(default)]
+    pub mtp_tokens: Vec<u32>,
+    #[serde(default)]
+    pub mtp_probs: Vec<f32>,
 }
 
 impl ActivationTensor {
@@ -447,6 +459,10 @@ impl ActivationTensor {
             every_row: false,
             guess: false,
             wire: String::new(),
+            tokens: Vec::new(),
+            mtp_want: 0,
+            mtp_tokens: Vec::new(),
+            mtp_probs: Vec::new(),
         }
     }
 
@@ -755,6 +771,10 @@ impl From<&ActivationTensor> for pb::ActivationTensor {
             every_row: activation.every_row,
             guess: activation.guess,
             wire: activation.wire.clone(),
+            tokens: activation.tokens.clone(),
+            mtp_want: activation.mtp_want,
+            mtp_tokens: activation.mtp_tokens.clone(),
+            mtp_probs: activation.mtp_probs.clone(),
         }
     }
 }
@@ -791,6 +811,10 @@ impl TryFrom<pb::ActivationTensor> for ActivationTensor {
             every_row: activation.every_row,
             guess: activation.guess,
             wire: activation.wire,
+            tokens: activation.tokens,
+            mtp_want: activation.mtp_want,
+            mtp_tokens: activation.mtp_tokens,
+            mtp_probs: activation.mtp_probs,
         };
         validation::validate_activation_tensor(&activation)?;
         Ok(activation)
@@ -1055,6 +1079,10 @@ mod tests {
             every_row: false,
             guess: false,
             wire: String::new(),
+            tokens: Vec::new(),
+            mtp_want: 0,
+            mtp_tokens: Vec::new(),
+            mtp_probs: Vec::new(),
         })
         .unwrap_err();
 
@@ -1077,6 +1105,10 @@ mod tests {
             every_row: false,
             guess: false,
             wire: String::new(),
+            tokens: Vec::new(),
+            mtp_want: 0,
+            mtp_tokens: Vec::new(),
+            mtp_probs: Vec::new(),
         })
         .unwrap_err();
 

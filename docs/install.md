@@ -210,6 +210,14 @@ The answers are kept in `guesses/` in the data directory of the leader.
 `BITTY_GUESS_CACHE=request` keeps nothing between requests, `off` turns it off.
 See "Guesses from text" in [engine/README.md](../engine/README.md).
 
+On a model with an MTP head (Qwen4 has one) the final stage also guesses: after
+each pass the head proposes up to 3 tokens that follow, and the next pass checks
+them along with its token, so new text gets guesses too. They ride back with the
+answer of the final stage and cost no trip of their own. `BITTY_MTP_GUESSES=N`
+on the leader changes the number (0 turns them off), `BITTY_MTP=0` on a node
+keeps its engine from loading the head. A final stage file cut before the head
+had the token embeddings it needs is cut again once.
+
 Slower nodes get their layers in a lower quantization of the model (Q3 or
 Q2), which they fetch by themselves: smaller weights are read faster and more
 of them fit. `BITTY_LOW_QUANT=off` on the leader keeps every node on the model
