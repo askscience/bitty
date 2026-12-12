@@ -2627,7 +2627,7 @@ fn parse_generate(args: &mut impl Iterator<Item = String>) -> Result<GenerateCon
     let mut config = GenerateConfig {
         node: String::new(),
         prompt: String::new(),
-        max_tokens: 32,
+        max_tokens: 0,
         temperature: "0".into(),
         options: GenerateOptions::default(),
         data_dir: None,
@@ -2668,7 +2668,7 @@ fn parse_chat(args: &mut impl Iterator<Item = String>) -> Result<ChatConfig, Str
         model: None,
         node: None,
         prompt: None,
-        max_tokens: 128,
+        max_tokens: 0,
         temperature: "0.7".into(),
         data_dir: None,
     };
@@ -4749,7 +4749,7 @@ fn print_help() {
     println!("  bitty node --model PATH");
     println!("  bitty node --join 'iroh://INVITE' --model PATH");
     println!("  bitty node --no-iroh --join HOST:PORT --model PATH");
-    println!("  bitty generate --prompt TEXT [--node TARGET] [--max-tokens N] [--temperature T]");
+    println!("  bitty generate --prompt TEXT [--node TARGET] [--max-tokens N, 0 = the whole answer] [--temperature T]");
     println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|q3|q2|f16]");
     println!("                 [--conversation NAME] [--cluster-token TOKEN]");
     println!("  bitty chat [MODEL] [--prompt TEXT] [--node TARGET]");
@@ -5063,7 +5063,7 @@ mod tests {
             CliCommand::Generate(config) => {
                 assert_eq!(config.node, "127.0.0.1:50051");
                 assert_eq!(config.prompt, "Hello");
-                assert_eq!(config.max_tokens, 32);
+                assert_eq!(config.max_tokens, 0);
             }
             other => panic!("unexpected command: {other:?}"),
         }

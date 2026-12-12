@@ -148,6 +148,19 @@ fn prefill_piece() -> Option<usize> {
     (piece > 0).then_some(piece)
 }
 
+/// Tokens of one request on the workers, prompt and answer together: the context the stages
+/// start with (`StageOptions::context`).
+const REQUEST_CONTEXT: usize = 8192;
+/// Room kept free at the end of the context for the guesses of the last passes.
+const GUESS_ROOM: usize = 32;
+
+/// The most tokens an answer may have after a prompt of `prompt` tokens.
+fn answer_room(prompt: usize) -> u32 {
+    REQUEST_CONTEXT
+        .saturating_sub(prompt + GUESS_ROOM)
+        .clamp(1, u32::MAX as usize) as u32
+}
+
 /// A conversation whose state the workers keep, to go on from where they stopped.
 #[derive(Debug)]
 struct KeptConversation {
@@ -1548,6 +1561,13 @@ impl NetworkCoordinator {
         if current_input.is_empty() {
             return Err(Status::invalid_argument("the prompt is empty"));
         }
+        // 0 asks for the whole answer: it ends where the model ends it, or where the context
+        // of a request is full
+        let max_new_tokens = if request.max_new_tokens == 0 {
+            answer_room(current_input.len())
+        } else {
+            max_new_tokens
+        };
         let mut sampler = Sampler::new(SamplingOptions {
             temperature: request.temperature,
             top_k: if request.top_k == 0 {
@@ -3005,6 +3025,12 @@ mod update_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_answer_fills_what_the_context_leaves() {
+        assert_eq!(answer_room(100) as usize, REQUEST_CONTEXT - 100 - GUESS_ROOM);
+        assert_eq!(answer_room(REQUEST_CONTEXT), 1);
+    }
 
     #[test]
     fn the_progress_of_a_download_is_not_a_new_state() {

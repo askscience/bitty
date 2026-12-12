@@ -167,6 +167,10 @@ Friendly alias for interactive model use.
 bitty chat bitnet-b1.58
 ```
 
+An answer goes on until the model ends it: `--max-tokens 0`, the default of
+`bitty chat` and `bitty generate`, leaves it only the room of the request's
+context (8192 tokens with the prompt). `--max-tokens N` stops it after N tokens.
+
 On a cluster each message is a question on its own. `/memory on` keeps the
 conversation: the leader remembers it and the machines go on from where they
 stopped, so a new message reads only itself, not everything said before.
