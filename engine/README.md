@@ -300,10 +300,19 @@ it looks for the last token alone a few places around where the copy had
 reached, and goes on from there: a model that corrects a text changes a word and
 copies on right after it. If the request has nothing, it looks in the answers the ring
 gave before: the last three tokens are looked up in an index of them, and the
-continuation most of them share is sent. The answers are kept as token ids in
+continuation with the most weight is sent. The answers are kept as token ids in
 `guesses/` in the data directory of the leader, about 4 MB for a million tokens
-(`BITTY_GUESS_HISTORY_TOKENS` sets the limit, the oldest half goes first), one
-file per model file and vocabulary size.
+(`BITTY_GUESS_HISTORY_TOKENS` sets the limit), one file per model file and
+vocabulary size.
+
+Every answer has a score: the tokens its guesses saved, and one point each time
+the same answer is given again, which is kept once and not copied. A place in an
+answer weighs one plus that score when the continuations are compared. Past the
+limit every score is halved and the history keeps the answers that served most,
+the newest first among equals, down to half the limit: what many people ask stays,
+what nobody used goes, and what served long ago gives way to what serves now. The
+scores are saved with the answers; a file from before them opens with every
+score at 0.
 
 The guesses go through the same check as the ones of the draft model, which is
 asked only when the text has none. A pass with no match is a plain pass.

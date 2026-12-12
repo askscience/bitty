@@ -1522,6 +1522,8 @@ impl NetworkCoordinator {
             let text_before_pass = text_tokens.len();
             let mut guesses = Vec::new();
             let mut guess_source = "";
+            // the earlier answer the guesses come from, to count what it saved
+            let mut history_answer = None;
             let mtp_ready = std::mem::take(&mut mtp_next);
             if pending.len() == 1 && guess_mode != GuessCacheMode::Off {
                 let room = (max_new_tokens - produced).saturating_sub(1) as usize;
@@ -1547,9 +1549,10 @@ impl NetworkCoordinator {
                         .unwrap_or_else(|poison| poison.into_inner());
                     if let Some(found) = history
                         .as_ref()
-                        .and_then(|history| history.propose(&text_tokens, count))
+                        .and_then(|history| history.propose_from(&text_tokens, count))
                     {
-                        guesses = found;
+                        guesses = found.tokens;
+                        history_answer = Some(found.answer);
                         guess_source = "earlier answers";
                     }
                 }
@@ -1914,6 +1917,16 @@ impl NetworkCoordinator {
             guessed += guesses.len();
             kept += accepted;
             let checked = (accepted, guesses.len());
+            if let (Some(answer), "earlier answers") = (history_answer, guess_source) {
+                if let Some(history) = self
+                    .guess_history
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .as_mut()
+                {
+                    history.credit(answer, accepted);
+                }
+            }
             if guess_source == "the MTP head" {
                 mtp_guessed += guesses.len();
                 mtp_kept += accepted;

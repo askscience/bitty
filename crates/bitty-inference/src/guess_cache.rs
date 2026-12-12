@@ -27,9 +27,10 @@ const DEFAULT_HISTORY_TOKENS: usize = 1 << 20;
 const PLACES_PER_KEY: usize = 8;
 /// Marks the boundary between two answers in the history: no guess runs across it.
 const BOUNDARY: u32 = u32::MAX;
-/// The start of the history file, followed by a version and the token count.
+/// The start of the history file, followed by a version, the token count and the tokens; from
+/// version 2 on, the answer count and the score of each answer.
 const FILE_MAGIC: &[u8; 4] = b"BGHC";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 
 /// What `BITTY_GUESS_CACHE` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,15 +152,43 @@ impl TextLookup {
 }
 
 /// The answers the ring gave before, as token ids, with an index of where each run of three
-/// tokens appears. Bounded: past the limit the oldest half is dropped.
+/// tokens appears.
+///
+/// Every answer has a score: the tokens it saved, each time its guesses were kept, and one for
+/// each time the same answer was given again. Past the limit the history keeps the answers that
+/// served most, and the newest among the ones that never did, down to half the limit; before
+/// that every score is halved, so what served long ago gives way to what serves now.
 #[derive(Debug)]
 pub struct GuessHistory {
     tokens: Vec<u32>,
     index: HashMap<[u32; 3], Vec<u32>>,
+    /// One entry per answer, in the order of `tokens`.
+    answers: Vec<KeptAnswer>,
+    /// The answer with each content, to give a repeated one its score instead of a copy.
+    by_content: HashMap<u64, u64>,
+    next_id: u64,
     limit: usize,
     file: Option<PathBuf>,
     /// Answers added since the history was last written to its file.
     unsaved: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeptAnswer {
+    /// Stays the same while the answer is kept, whatever is dropped before it.
+    id: u64,
+    /// Where it starts in `tokens`.
+    start: u32,
+    /// What it served: tokens kept from its guesses, and repeats.
+    score: f32,
+}
+
+/// A guess from the history, and the answer it came from: [`GuessHistory::credit`] takes it
+/// with the tokens that were kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryGuess {
+    pub tokens: Vec<u32>,
+    pub answer: u64,
 }
 
 impl GuessHistory {
@@ -168,6 +197,9 @@ impl GuessHistory {
         Self {
             tokens: Vec::new(),
             index: HashMap::new(),
+            answers: Vec::new(),
+            by_content: HashMap::new(),
+            next_id: 0,
             limit: limit.max(LONGEST_MATCH * 4),
             file: None,
             unsaved: 0,
@@ -183,8 +215,9 @@ impl GuessHistory {
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_HISTORY_TOKENS);
         let mut history = Self::new(limit);
-        if let Some(tokens) = read_tokens(&file) {
+        if let Some((tokens, scores)) = read_history(&file) {
             history.tokens = tokens;
+            history.rebuild_answers(&scores);
             history.trim();
             history.reindex();
         }
@@ -203,20 +236,40 @@ impl GuessHistory {
 
     /// Adds an answer: `lead` is the end of the prompt it answered (the turn markers of the
     /// chat template), so that its first tokens can be guessed too; `answer` is what the
-    /// model wrote.
+    /// model wrote. An answer that is already there gets a point instead of a copy.
     pub fn add(&mut self, lead: &[u32], answer: &[u32]) {
         if answer.is_empty() {
             return;
         }
         let lead = &lead[lead.len().saturating_sub(LONGEST_MATCH)..];
+        let content: Vec<u32> = lead
+            .iter()
+            .chain(answer)
+            .copied()
+            .filter(|token| *token != BOUNDARY)
+            .collect();
+        let hash = content_hash(&content);
+        if let Some(position) = self
+            .by_content
+            .get(&hash)
+            .and_then(|id| self.position_of(*id))
+            .filter(|position| self.content_of(*position) == content.as_slice())
+        {
+            self.answers[position].score += 1.0;
+            self.unsaved += 1;
+            return;
+        }
         let start = self.tokens.len();
-        self.tokens.extend(
-            lead.iter()
-                .chain(answer)
-                .copied()
-                .filter(|token| *token != BOUNDARY),
-        );
+        self.tokens.extend(&content);
         self.tokens.push(BOUNDARY);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.answers.push(KeptAnswer {
+            id,
+            start: start as u32,
+            score: 0.0,
+        });
+        self.by_content.insert(hash, id);
         if self.tokens.len() > self.limit {
             self.trim();
             self.reindex();
@@ -227,39 +280,60 @@ impl GuessHistory {
     }
 
     /// Up to `count` tokens that followed the last three tokens of `text` in earlier answers.
-    /// Of the places where they appear, the continuation that most of them share wins; among
-    /// equals, the most recent.
     pub fn propose(&self, text: &[u32], count: usize) -> Option<Vec<u32>> {
+        self.propose_from(text, count).map(|guess| guess.tokens)
+    }
+
+    /// [`GuessHistory::propose`] with the answer the guess comes from. Of the places where the
+    /// last three tokens appear, the continuation with the most weight wins, each place
+    /// weighing one and the score of its answer; among equals, the most recent.
+    pub fn propose_from(&self, text: &[u32], count: usize) -> Option<HistoryGuess> {
         if count == 0 || text.len() < LONGEST_MATCH {
             return None;
         }
         let key: [u32; 3] = text[text.len() - LONGEST_MATCH..].try_into().ok()?;
         let places = self.index.get(&key)?;
-        // how many places go on with each first token, and the most recent place for each
-        let mut votes: HashMap<u32, (usize, usize)> = HashMap::new();
+        // the weight of each first token, and the most recent place for each
+        let mut votes: HashMap<u32, (f32, usize)> = HashMap::new();
         for (order, place) in places.iter().enumerate() {
             let next = *place as usize + LONGEST_MATCH;
             let Some(&token) = self.tokens.get(next).filter(|token| **token != BOUNDARY) else {
                 continue;
             };
-            let entry = votes.entry(token).or_insert((0, order));
-            entry.0 += 1;
+            let weight = 1.0 + self.answers[self.answer_at(*place as usize)].score;
+            let entry = votes.entry(token).or_insert((0.0, order));
+            entry.0 += weight;
             entry.1 = order;
         }
-        let (_, (_, order)) = votes
-            .into_iter()
-            .max_by_key(|(_, (count, order))| (*count, *order))?;
+        let (_, (_, order)) = votes.into_iter().max_by(|a, b| {
+            (a.1 .0, a.1 .1)
+                .partial_cmp(&(b.1 .0, b.1 .1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
         let from = places[order] as usize + LONGEST_MATCH;
-        let guesses: Vec<u32> = self.tokens[from..]
+        let tokens: Vec<u32> = self.tokens[from..]
             .iter()
             .take(count)
             .take_while(|token| **token != BOUNDARY)
             .copied()
             .collect();
-        (!guesses.is_empty()).then_some(guesses)
+        let answer = self.answers[self.answer_at(from)].id;
+        (!tokens.is_empty()).then_some(HistoryGuess { tokens, answer })
     }
 
-    /// Writes the history to its file when answers were added since the last time. The file
+    /// Counts `kept` tokens that the guesses of `answer` saved. An answer dropped since does
+    /// not count.
+    pub fn credit(&mut self, answer: u64, kept: usize) {
+        if kept == 0 {
+            return;
+        }
+        if let Some(position) = self.position_of(answer) {
+            self.answers[position].score += kept as f32;
+            self.unsaved += 1;
+        }
+    }
+
+    /// Writes the history to its file when something changed since the last time. The file
     /// is written beside and then renamed, so it is never seen half written.
     pub fn save(&mut self) -> std::io::Result<()> {
         let Some(file) = self.file.clone() else {
@@ -268,22 +342,111 @@ impl GuessHistory {
         if self.unsaved == 0 {
             return Ok(());
         }
-        write_tokens(&file, &self.tokens)?;
+        let scores: Vec<f32> = self.answers.iter().map(|answer| answer.score).collect();
+        write_history(&file, &self.tokens, &scores)?;
         self.unsaved = 0;
         Ok(())
     }
 
-    /// Drops the oldest answers until at most half the limit is left, at a boundary.
+    /// The answer that holds the token at `place`.
+    fn answer_at(&self, place: usize) -> usize {
+        self.answers
+            .partition_point(|answer| answer.start as usize <= place)
+            .saturating_sub(1)
+    }
+
+    fn position_of(&self, id: u64) -> Option<usize> {
+        self.answers
+            .binary_search_by_key(&id, |answer| answer.id)
+            .ok()
+    }
+
+    /// The tokens of the answer at `position`, without its boundary.
+    fn content_of(&self, position: usize) -> &[u32] {
+        let start = self.answers[position].start as usize;
+        let end = self
+            .answers
+            .get(position + 1)
+            .map_or(self.tokens.len(), |next| next.start as usize);
+        &self.tokens[start..end.saturating_sub(1).max(start)]
+    }
+
+    /// The answers of `tokens`, with the scores read from a file (missing ones are 0).
+    fn rebuild_answers(&mut self, scores: &[f32]) {
+        self.answers.clear();
+        let mut start = 0usize;
+        for (place, token) in self.tokens.iter().enumerate() {
+            if *token == BOUNDARY {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.answers.push(KeptAnswer {
+                    id,
+                    start: start as u32,
+                    score: scores.get(self.answers.len()).copied().unwrap_or(0.0),
+                });
+                start = place + 1;
+            }
+        }
+        // a history that does not end on a boundary loses its unfinished end
+        self.tokens.truncate(start);
+        self.rehash();
+    }
+
+    fn rehash(&mut self) {
+        self.by_content = (0..self.answers.len())
+            .map(|position| {
+                (
+                    content_hash(self.content_of(position)),
+                    self.answers[position].id,
+                )
+            })
+            .collect();
+    }
+
+    /// Past the limit: halves every score, then keeps the answers that served most, the
+    /// newest first among equals, down to half the limit, in their order.
     fn trim(&mut self) {
         if self.tokens.len() <= self.limit {
             return;
         }
-        let keep_from = self.tokens.len() - self.limit / 2;
-        let cut = self.tokens[keep_from..]
-            .iter()
-            .position(|token| *token == BOUNDARY)
-            .map_or(self.tokens.len(), |offset| keep_from + offset + 1);
-        self.tokens.drain(..cut);
+        for answer in &mut self.answers {
+            answer.score /= 2.0;
+        }
+        let sizes: Vec<usize> = (0..self.answers.len())
+            .map(|position| self.content_of(position).len() + 1)
+            .collect();
+        let mut ranked: Vec<usize> = (0..self.answers.len()).collect();
+        ranked.sort_by(|a, b| {
+            let (a, b) = (&self.answers[*a], &self.answers[*b]);
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.id.cmp(&a.id))
+        });
+        let mut keep = vec![false; self.answers.len()];
+        let mut room = self.limit / 2;
+        for position in ranked {
+            if sizes[position] <= room {
+                room -= sizes[position];
+                keep[position] = true;
+            }
+        }
+        let mut tokens = Vec::with_capacity(self.limit / 2);
+        let mut answers = Vec::new();
+        for (position, kept) in keep.iter().enumerate() {
+            if !kept {
+                continue;
+            }
+            let mut answer = self.answers[position];
+            let content = self.content_of(position);
+            answer.start = tokens.len() as u32;
+            tokens.extend_from_slice(content);
+            tokens.push(BOUNDARY);
+            answers.push(answer);
+        }
+        self.tokens = tokens;
+        self.answers = answers;
+        self.rehash();
     }
 
     fn reindex(&mut self) {
@@ -309,6 +472,13 @@ impl GuessHistory {
             }
         }
     }
+}
+
+fn content_hash(tokens: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tokens.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Weight, in passes, of the chance carried over from earlier requests against the passes
@@ -589,7 +759,9 @@ pub fn history_file_name(model: &Path, vocab_size: u32) -> String {
     format!("{stem}.v{vocab_size}.guesses")
 }
 
-fn read_tokens(file: &Path) -> Option<Vec<u32>> {
+/// The tokens and the answer scores of a history file. A file of the first version has no
+/// scores: every answer starts at 0.
+fn read_history(file: &Path) -> Option<(Vec<u32>, Vec<f32>)> {
     let mut bytes = Vec::new();
     std::fs::File::open(file)
         .ok()?
@@ -598,32 +770,49 @@ fn read_tokens(file: &Path) -> Option<Vec<u32>> {
     if bytes.len() < 12 || &bytes[..4] != FILE_MAGIC {
         return None;
     }
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
-    if word(4) != FILE_VERSION {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let version = word(4)?;
+    if version != 1 && version != FILE_VERSION {
         return None;
     }
-    let count = word(8) as usize;
-    let body = &bytes[12..];
-    if body.len() != count * 4 {
+    let count = word(8)? as usize;
+    let end = 12usize.checked_add(count.checked_mul(4)?)?;
+    let tokens: Vec<u32> = bytes
+        .get(12..end)?
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
+        .collect();
+    if version == 1 {
+        return (bytes.len() == end).then_some((tokens, Vec::new()));
+    }
+    let answers = word(end)? as usize;
+    let scores_end = end.checked_add(4)?.checked_add(answers.checked_mul(4)?)?;
+    if bytes.len() != scores_end {
         return None;
     }
-    Some(
-        body.chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
-            .collect(),
-    )
+    let scores = bytes[end + 4..scores_end]
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("four bytes")))
+        .collect();
+    Some((tokens, scores))
 }
 
-fn write_tokens(file: &Path, tokens: &[u32]) -> std::io::Result<()> {
+fn write_history(file: &Path, tokens: &[u32], scores: &[f32]) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut bytes = Vec::with_capacity(12 + tokens.len() * 4);
+    let mut bytes = Vec::with_capacity(16 + tokens.len() * 4 + scores.len() * 4);
     bytes.extend_from_slice(FILE_MAGIC);
     bytes.extend_from_slice(&FILE_VERSION.to_le_bytes());
     bytes.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
     for token in tokens {
         bytes.extend_from_slice(&token.to_le_bytes());
+    }
+    bytes.extend_from_slice(&(scores.len() as u32).to_le_bytes());
+    for score in scores {
+        bytes.extend_from_slice(&score.to_le_bytes());
     }
     let partial = file.with_extension("guesses.partial");
     {
@@ -787,6 +976,70 @@ mod tests {
         // the first answers are gone, the last one is still there
         assert_eq!(history.propose(&[1000, 1, 2], 1), None);
         assert_eq!(history.propose(&[1019, 1, 2], 2), Some(vec![3, 4]));
+    }
+
+    #[test]
+    fn the_history_keeps_the_answers_that_serve_past_the_limit() {
+        let mut history = GuessHistory::new(60);
+        // an old answer that keeps saving tokens
+        history.add(&[], &[500, 1, 2, 3, 4]);
+        let useful = history.propose_from(&[500, 1, 2], 2).unwrap();
+        history.credit(useful.answer, 2);
+        history.credit(useful.answer, 2);
+        for answer in 0..30u32 {
+            history.add(&[], &[1000 + answer, 1, 2, 3, 4]);
+        }
+        assert!(history.len() <= 60);
+        // the useful one stayed while newer unused ones went
+        assert_eq!(history.propose(&[500, 1, 2], 2), Some(vec![3, 4]));
+        assert_eq!(history.propose(&[1000, 1, 2], 1), None);
+        assert_eq!(history.propose(&[1029, 1, 2], 2), Some(vec![3, 4]));
+    }
+
+    #[test]
+    fn a_repeated_answer_is_kept_once_and_weighs_more() {
+        let mut history = GuessHistory::new(1000);
+        let lead = [100, 101, 102];
+        history.add(&lead, &[1, 2, 3]);
+        let size = history.len();
+        history.add(&lead, &[1, 2, 3]);
+        assert_eq!(history.len(), size);
+        history.add(&lead, &[7, 8, 9]);
+        // the repeated answer weighs two against one, though it is older
+        assert_eq!(history.propose(&lead, 2), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn the_scores_come_back_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("bitty-scores-{}", std::process::id()));
+        let file = dir.join("model.v8.guesses");
+        let mut history = GuessHistory::open(&file);
+        let lead = [100, 101, 102];
+        history.add(&lead, &[1, 2, 3]);
+        history.add(&lead, &[7, 8, 9]);
+        let first = history.propose_from(&[100, 101, 102, 1], 2).unwrap();
+        history.credit(first.answer, 5);
+        history.save().unwrap();
+        // the older answer wins only by its score
+        let again = GuessHistory::open(&file);
+        assert_eq!(again.propose(&lead, 2), Some(vec![1, 2]));
+        // a file of the first version still opens, every score 0: the newest wins
+        let mut old = Vec::new();
+        old.extend_from_slice(b"BGHC");
+        old.extend_from_slice(&1u32.to_le_bytes());
+        let tokens = [
+            100u32, 101, 102, 1, 2, 3, BOUNDARY, 100, 101, 102, 7, 8, 9, BOUNDARY,
+        ];
+        old.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+        for token in tokens {
+            old.extend_from_slice(&token.to_le_bytes());
+        }
+        std::fs::write(&file, &old).unwrap();
+        assert_eq!(
+            GuessHistory::open(&file).propose(&lead, 2),
+            Some(vec![7, 8])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
