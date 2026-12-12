@@ -344,6 +344,7 @@ dependencies = [
  "rand 0.8.6",
  "serde",
  "sha2 0.10.9",
+ "sysinfo",
  "thiserror 1.0.69",
  "tokio",
  "tonic",

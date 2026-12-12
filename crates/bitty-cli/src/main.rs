@@ -2460,15 +2460,17 @@ fn parse_node(args: &mut impl Iterator<Item = String>) -> Result<NodeConfig, Str
     Ok(config)
 }
 
-/// `--draft N`: how many tokens the draft model guesses for one pass, 0 for none.
+/// `--wire F`: how the hidden states of the request go between the nodes.
 fn parse_wire(args: &mut impl Iterator<Item = String>) -> Result<String, String> {
     let value = required_next(args, "--wire")?;
     match value.as_str() {
-        "q8" | "q4" | "q3" | "q2" | "f16" => Ok(value),
-        other => Err(format!("--wire takes q8, q4, q3, q2 or f16, not {other}")),
+        // q3/q2: the token as q3, the guesses behind it as q2
+        "q8" | "q4" | "q3" | "q2" | "f16" | "q3/q2" => Ok(value),
+        other => Err(format!("--wire takes q8, q4, q3, q2, q3/q2 or f16, not {other}")),
     }
 }
 
+/// `--draft N`: how many tokens the draft model guesses for one pass, 0 for none.
 fn parse_draft(args: &mut impl Iterator<Item = String>) -> Result<i32, String> {
     let tokens: u16 = parse_next(args, "--draft")?;
     Ok(if tokens == 0 { -1 } else { i32::from(tokens) })

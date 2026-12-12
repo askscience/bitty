@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sysinfo.workspace = true
 async-trait.workspace = true
 bitty-model.workspace = true
 bitty-protocol.workspace = true

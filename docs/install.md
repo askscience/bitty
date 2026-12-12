@@ -244,6 +244,11 @@ is no longer the same wherever the model is cut: on Qwen4 cut in two, q8 kept
 three answers in six word for word and changed the others to other words of the
 same sense.
 
+`--wire q3/q2` (or `BITTY_GUESS_WIRE=q2` on the leader with q3) sends the token
+of a pass as q3 and the guesses behind it as q2, a third fewer bytes for each
+guess. The token chosen after a kept guess then comes from the lighter state, so
+it is off unless asked.
+
 The plan puts the near machines one after the other and the far ones after them,
 so each token crosses into the far ones once and back once. Near and far come
 from the round trip of the link the requests use, straight or through a relay,
@@ -366,6 +371,19 @@ itself, so that the nodes read their weights from the disk and the links open
 before the first request: after an update that request waited 10 s, the next
 ones 5. The log says `the ring went through a first token in N s`; that token
 is not kept with the answers the leader guesses from.
+
+The engine maps its stage file and reads a page the first time a token needs it,
+so the first passes after a load wait on the disk page by page. After starting
+the engine each node reads its stage file once from start to end, at the speed
+of the disk, so that the pages are in memory before they are asked for: the log
+says `read the stage file ahead: N MiB in S s`. A file the free memory could not
+hold is left alone. `BITTY_READ_AHEAD=0` turns it off.
+
+`BITTY_DRAFT_MODEL` gives the leader a small model with the same vocabulary as
+the big one (Qwen3.5-0.8B has the very tokens of Qwen4). Where the MTP head
+answers, the draft is only used by `--pipeline`: its guess for the next token
+goes out right behind every token, so that the ring starts on it before the
+token comes back.
 
 ## The leader's rate limit
 

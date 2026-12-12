@@ -394,6 +394,18 @@ pub fn hidden_to_f32(dtype: ActivationDType, payload: &[u8]) -> Option<Vec<u8>> 
         ActivationDType::Q2 if payload.len() % bits_block_bytes(2) == 0 => {
             Some(bits_to_f32_bytes(payload, 2))
         }
+        ActivationDType::Q3Q2 => {
+            let (head, rest) = payload.split_at_checked(4)?;
+            let first = u32::from_le_bytes(head.try_into().ok()?) as usize;
+            let (certain, guesses) = rest.split_at_checked(first)?;
+            if certain.len() % bits_block_bytes(3) != 0 || guesses.len() % bits_block_bytes(2) != 0
+            {
+                return None;
+            }
+            let mut out = bits_to_f32_bytes(certain, 3);
+            out.extend(bits_to_f32_bytes(guesses, 2));
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -576,11 +588,56 @@ impl StageExecutor {
         let process = self
             .start_engine(engine_path, model, range)
             .map_err(|err| ExecutorError::Failed(err.to_string()))?;
+        Self::read_ahead(model);
         *self.abort.lock().unwrap_or_else(|lock| lock.into_inner()) = Some(process.abort_handle());
         engine.process = Some(process);
         engine.quantization = Some(range.quantization);
         engine.head_elsewhere = range.head_elsewhere;
         Ok(())
+    }
+
+    /// The engine maps its file and reads a page the first time a token needs it: the first
+    /// passes after a load wait on the disk, page by page. Reading the file once from start to
+    /// end, behind the engine, puts it in the memory of the system at the speed of the disk.
+    /// A file the free memory could not hold is left alone: it would push out what it read.
+    /// `BITTY_READ_AHEAD=0` turns this off.
+    fn read_ahead(path: &Path) {
+        if std::env::var("BITTY_READ_AHEAD").is_ok_and(|value| value.trim() == "0") {
+            return;
+        }
+        let Ok(size) = std::fs::metadata(path).map(|meta| meta.len()) else {
+            return;
+        };
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        if size > system.available_memory() / 10 * 7 {
+            println!(
+                "the stage file ({} MiB) is not read ahead: the free memory would not hold it",
+                size >> 20
+            );
+            return;
+        }
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let started = std::time::Instant::now();
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return;
+            };
+            let mut buffer = vec![0u8; 8 << 20];
+            let mut read = 0u64;
+            while let Ok(count) = file.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                read += count as u64;
+            }
+            println!(
+                "read the stage file ahead: {} MiB in {:.1}s",
+                read >> 20,
+                started.elapsed().as_secs_f64()
+            );
+        });
     }
 
     /// Starts the engine for `range` on `model`, the file it opens: on a graphics card when
@@ -1035,7 +1092,12 @@ impl LayerExecutor for StageExecutor {
                 .is_some_and(|width| *width as usize % Q8_BLOCK == 0);
             let small = hidden && rows_fit_blocks;
             // the request says how, as the leader chose for it; else the setting of this stage
-            let wire = match activation.wire.as_str() {
+            // "q3/q2": the certain token as q3, the guesses behind it as q2
+            let (wire_name, guess_wire) = activation
+                .wire
+                .split_once('/')
+                .unwrap_or((activation.wire.as_str(), ""));
+            let wire = match wire_name {
                 "q8" => Wire::Q8,
                 "q4" => Wire::Q4,
                 "q3" => Wire::Q3,
@@ -1043,8 +1105,21 @@ impl LayerExecutor for StageExecutor {
                 "f16" => Wire::Plain,
                 _ => this.options.wire,
             };
-            let f16 = this.options.wire_f16 || activation.wire == "f16";
-            let (dtype, payload) = if small && wire == Wire::Q8 {
+            let f16 = this.options.wire_f16 || wire_name == "f16";
+            let width = shape.last().copied().unwrap_or(0) as usize;
+            let guess_rows_q2 = small
+                && wire == Wire::Q3
+                && guess_wire == "q2"
+                && every_row
+                && width > 0
+                && values.len() > width;
+            let (dtype, payload) = if guess_rows_q2 {
+                let certain = f32_to_bits(&values[..width], 3);
+                let mut payload = (certain.len() as u32).to_le_bytes().to_vec();
+                payload.extend(certain);
+                payload.extend(f32_to_bits(&values[width..], 2));
+                (ActivationDType::Q3Q2, payload)
+            } else if small && wire == Wire::Q8 {
                 (ActivationDType::Q8, f32_to_q8_bytes(&values))
             } else if small && wire == Wire::Q4 {
                 (ActivationDType::Q4, f32_to_q4_bytes(&values))
@@ -1202,6 +1277,34 @@ mod tests {
         assert!(super::q8_to_f32_bytes(&super::f32_to_q8_bytes(&[0.0; 32]))
             .iter()
             .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_q3_token_with_q2_guesses_comes_back_row_by_row() {
+        let width = 64;
+        let values: Vec<f32> = (0..width * 3)
+            .map(|index| ((index * 37 % 101) as f32 - 50.0) / 7.0)
+            .collect();
+        let certain = super::f32_to_bits(&values[..width], 3);
+        let mut payload = (certain.len() as u32).to_le_bytes().to_vec();
+        payload.extend(&certain);
+        payload.extend(super::f32_to_bits(&values[width..], 2));
+        let back =
+            super::hidden_to_f32(bitty_protocol::ActivationDType::Q3Q2, &payload).expect("decodes");
+        let as_q3 =
+            super::hidden_to_f32(bitty_protocol::ActivationDType::Q3, &certain).expect("q3");
+        let as_q2 = super::hidden_to_f32(
+            bitty_protocol::ActivationDType::Q2,
+            &super::f32_to_bits(&values[width..], 2),
+        )
+        .expect("q2");
+        assert_eq!(back.len(), values.len() * 4);
+        assert_eq!(&back[..width * 4], &as_q3[..]);
+        assert_eq!(&back[width * 4..], &as_q2[..]);
+        // a count past the end is refused, not read
+        let mut broken = payload.clone();
+        broken[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        assert!(super::hidden_to_f32(bitty_protocol::ActivationDType::Q3Q2, &broken).is_none());
     }
 
     #[test]

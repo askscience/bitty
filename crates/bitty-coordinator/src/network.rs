@@ -371,6 +371,16 @@ fn pipeline_wanted() -> bool {
         .unwrap_or(false)
 }
 
+/// `BITTY_GUESS_WIRE=q2` sends the guesses of a pass as q2 behind a q3 token: a third
+/// fewer bytes on the slow links, but the tokens chosen after a kept guess come from the
+/// lighter state. Off unless asked.
+fn guess_wire() -> Option<String> {
+    std::env::var("BITTY_GUESS_WIRE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| value == "q2")
+}
+
 /// `BITTY_CHAIN=0` makes every worker answer the coordinator, as it was before the workers
 /// learned to pass the result to each other.
 fn chain_wanted() -> bool {
@@ -1792,8 +1802,10 @@ impl NetworkCoordinator {
             }
             // The workers can only take back tokens of their last pass, and not its first
             // one: a guess goes with one certain token, not with the prompt.
-            if let (Some(model), 1, false, true) =
-                (&draft, pending.len(), pipeline, guesses.is_empty())
+            // The MTP head guesses better than a small model: where it answered, even with
+            // guesses not worth sending, the draft is left to the pipeline.
+            if let (Some(model), 1, false, true, true) =
+                (&draft, pending.len(), pipeline, guesses.is_empty(), mtp_ready.is_empty())
             {
                 let count =
                     draft_tokens.min((max_new_tokens - produced).saturating_sub(1) as usize);
@@ -1834,7 +1846,10 @@ impl NetworkCoordinator {
                 payload,
             );
             activation.every_row = !guesses.is_empty();
-            activation.wire = wire.clone();
+            activation.wire = match guess_wire().filter(|_| !guesses.is_empty() && wire == "q3") {
+                Some(lighter) => format!("{wire}/{lighter}"),
+                None => wire.clone(),
+            };
             activation.mtp_want = mtp_want;
             if rewind {
                 activation.rewind_to = fed as u32;

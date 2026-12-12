@@ -398,6 +398,10 @@ pub enum ActivationDType {
     /// As [`ActivationDType::Q3`] with 2 bits: `q` stands for `(2q - 3) / 3` times the
     /// largest. 10 bytes for 32 values.
     Q2,
+    /// The certain token in [`ActivationDType::Q3`] and the guesses behind it in
+    /// [`ActivationDType::Q2`]: a little-endian u32 count of the Q3 bytes, the Q3 rows, then
+    /// the Q2 rows. A guess is often thrown away, so it travels lighter.
+    Q3Q2,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -768,6 +772,7 @@ impl From<&ActivationTensor> for pb::ActivationTensor {
                 ActivationDType::Q4 => "q4",
                 ActivationDType::Q3 => "q3",
                 ActivationDType::Q2 => "q2",
+                ActivationDType::Q3Q2 => "q3q2",
             }
             .into(),
             payload: activation.payload.clone(),
@@ -801,6 +806,7 @@ impl TryFrom<pb::ActivationTensor> for ActivationTensor {
             "q4" => ActivationDType::Q4,
             "q3" => ActivationDType::Q3,
             "q2" => ActivationDType::Q2,
+            "q3q2" => ActivationDType::Q3Q2,
             other => return Err(ProtocolConversionError::UnknownDType(other.into())),
         };
         let activation = Self {

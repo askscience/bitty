@@ -88,8 +88,8 @@ worker
 first="$(generate_when_ready)" || die "no text from two nodes"
 echo "$first"
 
-echo "== hidden states in 8, 4, 3 and 2 bits"
-for wire in q8 q4 q3 q2; do
+echo "== hidden states in 8, 4, 3 and 2 bits, and guesses lighter than their token"
+for wire in q8 q4 q3 q2 q3/q2; do
     small="$(generate --wire "$wire")" || die "no text with --wire $wire"
     [ -n "$small" ] || die "empty text with --wire $wire"
 done
