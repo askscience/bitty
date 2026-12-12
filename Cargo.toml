@@ -28,6 +28,8 @@ futures = "0.3"
 half = "2"
 governor = "0.6"
 iroh = "0.98.2"
+# the relay types under iroh, for the QUIC address discovery of the cluster relays
+iroh-relay = { version = "0.98.0", default-features = false }
 # the QUIC library under iroh, for its congestion settings; the version iroh uses
 noq-proto = "0.17.0"
 metrics = "0.24"

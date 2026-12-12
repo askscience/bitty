@@ -14,6 +14,7 @@ bitty-protocol.workspace = true
 bitty-worker.workspace = true
 futures.workspace = true
 iroh.workspace = true
+iroh-relay.workspace = true
 noq-proto.workspace = true
 prost.workspace = true
 serde.workspace = true

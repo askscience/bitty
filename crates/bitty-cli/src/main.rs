@@ -609,8 +609,15 @@ async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
         println!("iroh node id: {}", iroh_node.node_id);
         println!("iroh bound sockets: {}", iroh_node.bound_sockets.join(", "));
         if config.join.is_none() {
-            let invite =
-                iroh_transport::iroh_uri_for_addr(&iroh_node.endpoint.addr(), &cluster_token);
+            // the cluster relays go in the invite too: a node that joins with it finds the
+            // leader behind them even before the leader has told it about them
+            let mut addr = iroh_node.endpoint.addr();
+            for relay in known_cluster_relays() {
+                if !addr.relay_urls().any(|known| *known == relay) {
+                    addr.addrs.insert(iroh::TransportAddr::Relay(relay));
+                }
+            }
+            let invite = iroh_transport::iroh_uri_for_addr(&addr, &cluster_token);
             remember_active_cluster(&data_dir, &invite)?;
             println!("bitty join: {}", invite);
         }
@@ -1354,6 +1361,7 @@ async fn register_and_heartbeat(
             let scheduler = RemoteScheduler::Iroh {
                 client: IrohSchedulerClient::new(endpoint.clone(), remote.clone(), token.clone()),
                 invite: remote.clone(),
+                misses: 0,
             };
             stay_registered(scheduler, config, &profile, worker_stats).await
         }
@@ -1699,8 +1707,31 @@ enum RemoteScheduler {
         /// The addresses written in the invite. They go stale when the leader restarts on
         /// another port or relay, so after a failure the leader is looked up by its id.
         invite: EndpointAddr,
+        /// Failed calls so far: each failure tries the leader another way.
+        misses: usize,
     },
 }
+
+/// The ways to the leader tried in turn after failed calls: the invite as written, the id
+/// alone, then the id behind each cluster relay with the invite's direct addresses.
+fn leader_ways(invite: &EndpointAddr, cluster: &[iroh::RelayUrl]) -> Vec<EndpointAddr> {
+    let mut ways = vec![
+        invite.clone(),
+        EndpointAddr::from_parts(invite.id, Vec::<iroh::TransportAddr>::new()),
+    ];
+    for relay in cluster {
+        let mut addrs: Vec<iroh::TransportAddr> = invite
+            .ip_addrs()
+            .map(|addr| iroh::TransportAddr::Ip(*addr))
+            .collect();
+        addrs.push(iroh::TransportAddr::Relay(relay.clone()));
+        ways.push(EndpointAddr::from_parts(invite.id, addrs));
+    }
+    ways
+}
+
+/// Set while the leader does not answer: the node keeps the public relays meanwhile.
+static LEADER_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A leader that is gone must not hold a worker forever in one call.
 const IROH_SCHEDULER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1729,11 +1760,12 @@ impl RemoteScheduler {
     }
 
     /// One call to the leader over iroh. After a failure the next call reaches the leader
-    /// another way: by id alone (its current addresses come from the lookup service), then
-    /// with the invite's addresses again.
+    /// another way, in turn: by id alone (its current addresses come from the lookup service),
+    /// behind each cluster relay this node knows, then with the invite's addresses again.
     async fn iroh_request<M, R>(
         client: &mut IrohSchedulerClient,
         invite: &EndpointAddr,
+        misses: &mut usize,
         op: u8,
         message: &M,
     ) -> Result<R, String>
@@ -1748,14 +1780,23 @@ impl RemoteScheduler {
                 IROH_SCHEDULER_TIMEOUT.as_secs()
             )),
         };
-        if result.is_err() {
-            // also after no answer in time: the connection may be to a leader that is gone
-            client.forget_connection();
-            client.remote = if client.remote.is_empty() {
-                invite.clone()
-            } else {
-                EndpointAddr::from_parts(invite.id, Vec::<iroh::TransportAddr>::new())
-            };
+        match &result {
+            Ok(_) => {
+                *misses = 0;
+                LEADER_LOST.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => {
+                // also after no answer in time: the connection may be to a leader that is gone
+                client.forget_connection();
+                *misses += 1;
+                let ways = leader_ways(invite, &known_cluster_relays());
+                client.remote = ways[*misses % ways.len()].clone();
+                // behind the cluster relay alone, a node cannot reach a leader that is not
+                // there: the public relays come back until the leader answers again
+                if *misses >= 3 {
+                    LEADER_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         result
     }
@@ -1781,8 +1822,12 @@ impl RemoteScheduler {
                     .map(tonic::Response::into_inner)
                     .map_err(|status| bitty_protocol::worker_client::status_text(&status))
             }
-            Self::Iroh { client, invite } => {
-                Self::iroh_request(client, invite, SCHEDULER_REGISTER_WORKER, &request).await
+            Self::Iroh {
+                client,
+                invite,
+                misses,
+            } => {
+                Self::iroh_request(client, invite, misses, SCHEDULER_REGISTER_WORKER, &request).await
             }
         }
     }
@@ -1805,8 +1850,12 @@ impl RemoteScheduler {
                     .map(tonic::Response::into_inner)
                     .map_err(|status| bitty_protocol::worker_client::status_text(&status))
             }
-            Self::Iroh { client, invite } => {
-                Self::iroh_request(client, invite, SCHEDULER_HEARTBEAT, &request).await
+            Self::Iroh {
+                client,
+                invite,
+                misses,
+            } => {
+                Self::iroh_request(client, invite, misses, SCHEDULER_HEARTBEAT, &request).await
             }
         }
     }
@@ -3082,7 +3131,7 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
         );
         let map: iroh::RelayMap = cluster
             .iter()
-            .map(|url| iroh::RelayConfig::new(url.clone(), None))
+            .map(cluster_relay_config)
             .collect();
         builder = builder.relay_mode(iroh::RelayMode::Custom(map));
     } else if let Some(relay) = nearest {
@@ -3190,8 +3239,7 @@ async fn use_relays(relays: &[String]) {
         }
         match relay.parse::<iroh::RelayUrl>() {
             Ok(url) => {
-                // no QUIC address discovery: the relay is served over HTTPS only
-                let config = Arc::new(iroh::RelayConfig::new(url.clone(), None));
+                let config = Arc::new(cluster_relay_config(&url));
                 endpoint.insert_relay(url.clone(), config).await;
                 eprintln!("bitty: the cluster relay {relay} is one of this node's relays");
                 fresh.push(url);
@@ -3226,7 +3274,17 @@ fn watch_cluster_relays(endpoint: Endpoint, cluster: Vec<iroh::RelayUrl>, behind
                     break;
                 }
             }
+            let lost = LEADER_LOST.load(std::sync::atomic::Ordering::Relaxed);
+            if lost && !set_aside.is_empty() {
+                for (relay, config) in set_aside.drain(..) {
+                    endpoint.insert_relay(relay, config).await;
+                }
+                eprintln!(
+                    "bitty: the leader does not answer behind the cluster relay; the public relays come back"
+                );
+            }
             match answering {
+                Some(_) if lost => misses = 0,
                 Some(url) => {
                     misses = 0;
                     if set_aside.is_empty() {
@@ -3255,6 +3313,18 @@ fn watch_cluster_relays(endpoint: Endpoint, cluster: Vec<iroh::RelayUrl>, behind
             sleep(Duration::from_secs(30)).await;
         }
     });
+}
+
+/// A cluster relay with its QUIC address discovery, on UDP 7842 like the public relays: that
+/// is where a node behind it learns its public address, without which no straight link opens
+/// across two routers. `BITTY_RELAY_QUIC_PORT` names another port, `0` a relay without it.
+fn cluster_relay_config(url: &iroh::RelayUrl) -> iroh::RelayConfig {
+    let port = std::env::var("BITTY_RELAY_QUIC_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(7842);
+    let quic = (port != 0).then(|| iroh_relay::RelayQuicConfig::new(port));
+    iroh::RelayConfig::new(url.clone(), quic)
 }
 
 /// Whether a relay takes a connection on its port.
@@ -4610,6 +4680,29 @@ fn print_help() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lost_leader_is_tried_by_id_and_behind_each_cluster_relay() {
+        let id = SecretKey::from_bytes(&[5; 32]).public();
+        let public: iroh::RelayUrl = "https://public.example/".parse().unwrap();
+        let cluster: iroh::RelayUrl = "https://cluster.example/".parse().unwrap();
+        let direct: std::net::SocketAddr = "203.0.113.7:4433".parse().unwrap();
+        let invite = EndpointAddr::from_parts(
+            id,
+            vec![
+                iroh::TransportAddr::Relay(public.clone()),
+                iroh::TransportAddr::Ip(direct),
+            ],
+        );
+        let ways = leader_ways(&invite, &[cluster.clone()]);
+        assert_eq!(ways.len(), 3);
+        assert_eq!(ways[0], invite);
+        assert!(ways[1].is_empty());
+        assert_eq!(ways[2].relay_urls().collect::<Vec<_>>(), vec![&cluster]);
+        assert_eq!(ways[2].ip_addrs().collect::<Vec<_>>(), vec![&direct]);
+        assert!(ways.iter().all(|way| way.id == id));
+        assert_eq!(leader_ways(&invite, &[]).len(), 2);
+    }
+
     #[test]
     fn the_nearest_relay_wins() {
         let timed = vec![

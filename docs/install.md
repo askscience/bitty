@@ -346,7 +346,24 @@ relays it was given in `~/.bitty/cluster-relays` and, when one answers, starts
 behind it from the first link (`this node starts behind the cluster relay`).
 Every 30 s the node
 checks that a cluster relay takes a connection; after three misses in a row
-the public relays come back (`no cluster relay answers`). On the test ring,
+the public relays come back (`no cluster relay answers`). They come back too
+while the leader does not answer: after three failed calls the node tries the
+leader in turn as the invite says, by its id alone (the lookup service knows its
+current relay) and behind each cluster relay it knows, and keeps the public
+relays until the leader answers (`the leader does not answer behind the cluster
+relay`). The invite of a leader with cluster relays names them as well, so a new
+node finds the leader behind them before it has the file.
+
+A node learns its public address from a relay through QUIC address discovery on
+UDP 7842. Without it on the cluster relay a node only knows its own network
+(`no UDP gets out, every link goes through a relay`) and no straight link opens
+across two routers, so the cluster relay should run it: `enable_quic_addr_discovery
+= true` with a `[tls]` section for the certificate (`cert_mode = "Manual"`,
+`quic_bind_addr = "[::]:7842"`, and `dangerous_http_only = true` when a web
+server in front serves the relay itself), and UDP 7842 open in the firewall.
+`BITTY_RELAY_QUIC_PORT` names another port on the nodes, `0` a relay without it.
+
+On the test ring,
 two endpoints that could only meet through a relay passed 2 MB at 118 KB a
 second through the public relay of Frankfurt (round trip 178 ms) and at 1.6 MB
 a second through the cluster's own (80 ms). Such a relay is the `iroh-relay` server of the same iroh version
