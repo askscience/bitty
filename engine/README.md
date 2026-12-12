@@ -326,7 +326,15 @@ guesses come back to the leader with the logits. The leader sends them in the
 next pass when the token it chose is the one the head started from, and when
 the text offers no longer guess. With the whole Qwen4 on one machine and 3
 guesses, 64 tokens took 21 passes instead of 64, with 45 of 60 guesses kept.
-`BITTY_MTP_GUESSES` on the leader sets the count (3, 0 off).
+`BITTY_MTP_GUESSES` on the leader sets how many the head makes (3, 0 off).
+
+How many of them a pass carries is chosen as for the guesses from text: the
+leader keeps the time of a pass by its number of guesses and sends the count
+that gives the most tokens a second. The chance of each guess is the
+probability the head gave it, scaled by how much of what it promised the head
+kept on this ring so far. On a relay where each guess makes a pass much longer
+only sure guesses go; on a fast link all of them do. A request that wants no
+guesses (`--no-draft`) leaves the head out of the work.
 
 ## The head on the leader
 

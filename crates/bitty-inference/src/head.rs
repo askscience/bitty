@@ -78,7 +78,10 @@ impl HeadModel {
         let session = *self.sessions.get(request).ok_or_else(|| {
             StageProcessError::Engine(format!("request {request} has no state on the head"))
         })?;
-        self.process.with_tokens(ids.to_vec(), want);
+        // a request that wants no guesses leaves the MTP head alone
+        if want > 0 {
+            self.process.with_tokens(ids.to_vec(), want);
+        }
         let result =
             self.process
                 .decode_hidden(session, position, ids.len() as u32, hidden, every_row);

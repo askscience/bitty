@@ -927,7 +927,8 @@ impl LayerExecutor for StageExecutor {
             let last = range.end_layer_exclusive == layer_count && !range.head_elsewhere;
 
             let process = engine.process.as_mut().expect("process started");
-            if last && ids.len() == tokens {
+            // a request that wants no guesses leaves the head of the MTP alone
+            if last && ids.len() == tokens && activation.mtp_want > 0 {
                 process.with_tokens(ids.clone(), activation.mtp_want);
             }
             let tag = guess_tag(&activation.request_id, activation.token_position);

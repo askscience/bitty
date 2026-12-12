@@ -351,6 +351,9 @@ pub struct GuessTuning {
     /// Guesses that were right, and passes where one was wrong, over earlier requests.
     right: f64,
     wrong: f64,
+    /// The guesses of the MTP head: the tokens its probabilities promised, and the tokens kept.
+    head_promised: f64,
+    head_kept: f64,
 }
 
 /// How the guesses of one request went: guesses right, and passes where one was wrong.
@@ -505,6 +508,47 @@ impl GuessTuning {
             .0
     }
 
+    /// Counts a pass with guesses of the MTP head: `promised` is what their probabilities said
+    /// would be kept (the sum of their running products), `kept` what was.
+    pub fn record_head(&mut self, promised: f64, kept: usize) {
+        if promised <= 0.0 {
+            return;
+        }
+        self.head_promised = self.head_promised * CHANCE_FADE + promised;
+        self.head_kept = self.head_kept * CHANCE_FADE + kept as f64;
+    }
+
+    /// The chance that a guess of the MTP head is right, from the probability the head gave it
+    /// and how far the head has been too sure or too shy on this ring.
+    pub fn head_chance(&self, probability: f32) -> f64 {
+        // a few passes' worth of trust in the head before it has shown anything
+        const PRIOR: f64 = 4.0;
+        let scale = (self.head_kept + PRIOR) / (self.head_promised + PRIOR);
+        (f64::from(probability) * scale).clamp(0.0, 0.98)
+    }
+
+    /// How many of the guesses a pass should carry, at most `limit`, when guess `i` is right
+    /// with `chances[i]` given the ones before it: the count that gives the most tokens for
+    /// the time a pass of that size takes on this ring. 0 means a pass without guesses.
+    pub fn best_count_for(&self, chances: &[f64], limit: usize) -> usize {
+        let limit = limit.min(chances.len());
+        let cost = |guesses: usize| {
+            self.pass_ms(guesses)
+                .unwrap_or(1.0 + ASSUMED_COST_PER_GUESS * guesses as f64)
+        };
+        let mut best = (0, 1.0 / cost(0));
+        let (mut tokens, mut all_right) = (1.0, 1.0);
+        for (guesses, chance) in chances.iter().take(limit).enumerate() {
+            all_right *= chance;
+            tokens += all_right;
+            let rate = tokens / cost(guesses + 1);
+            if rate > best.1 {
+                best = (guesses + 1, rate);
+            }
+        }
+        best.0
+    }
+
     /// One line for the log: the time of a pass by its guesses, and the chance across
     /// requests.
     pub fn summary(&self) -> String {
@@ -517,9 +561,10 @@ impl GuessTuning {
             })
             .collect();
         format!(
-            "ms per pass by guesses [{}], a guess is right {:.0}% of the time",
+            "ms per pass by guesses [{}], a guess is right {:.0}% of the time, the MTP head keeps {:.0}% of what it promises",
             times.join(", "),
-            self.chance(RequestGuesses::default()) * 100.0
+            self.chance(RequestGuesses::default()) * 100.0,
+            (self.head_kept + 4.0) / (self.head_promised + 4.0) * 100.0
         )
     }
 }
@@ -593,6 +638,30 @@ fn write_tokens(file: &Path, tokens: &[u32]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn the_head_sends_as_many_guesses_as_pay_on_the_ring() {
+        let mut tuning = GuessTuning::default();
+        // a slow link: every guess makes the pass 40% longer
+        for _ in 0..20 {
+            tuning.record_pass(0, 500.0);
+            tuning.record_pass(1, 700.0);
+            tuning.record_pass(2, 900.0);
+            tuning.record_pass(3, 1100.0);
+        }
+        // sure guesses pay all the way, unsure ones not at all
+        assert_eq!(tuning.best_count_for(&[0.95, 0.95, 0.95], 3), 3);
+        assert_eq!(tuning.best_count_for(&[0.3, 0.3, 0.3], 3), 0);
+        // one sure guess, then two unsure ones
+        assert_eq!(tuning.best_count_for(&[0.9, 0.2, 0.2], 3), 1);
+        // the limit holds
+        assert_eq!(tuning.best_count_for(&[0.95, 0.95, 0.95], 2), 2);
+        // a head that keeps half of what it promises gets half the chance
+        for _ in 0..50 {
+            tuning.record_head(2.0, 1);
+        }
+        assert!((tuning.head_chance(0.8) - 0.4).abs() < 0.05);
+    }
 
     #[test]
     fn the_request_text_gives_what_followed_the_last_tokens() {

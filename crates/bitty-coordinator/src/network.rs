@@ -1490,7 +1490,7 @@ impl NetworkCoordinator {
         } else {
             mtp_guess_count()
         };
-        let mut mtp_next: Vec<u32> = Vec::new();
+        let mut mtp_next: Vec<(u32, f32)> = Vec::new();
         let (mut mtp_guessed, mut mtp_kept) = (0usize, 0usize);
         let mut text_lookup = TextLookup::new();
         let mut request_guesses = RequestGuesses::default();
@@ -1554,12 +1554,36 @@ impl NetworkCoordinator {
                     }
                 }
             }
-            // the head's guesses unless the text offers more
-            if pending.len() == 1 && mtp_ready.len() > guesses.len() {
+            // The head's guesses unless the text offers more: as many as pay on this ring,
+            // from the chance of each and what a pass of each size has cost.
+            let mut head_promised = 0.0;
+            if pending.len() == 1 && !mtp_ready.is_empty() {
                 let room = (max_new_tokens - produced).saturating_sub(1) as usize;
-                guesses = mtp_ready;
-                guesses.truncate(take_back_limit.min(room));
-                guess_source = "the MTP head";
+                let limit = take_back_limit.min(room).min(mtp_ready.len());
+                let mut count = {
+                    let tuning = self.tuning();
+                    let chances: Vec<f64> = mtp_ready
+                        .iter()
+                        .map(|(_, probability)| tuning.head_chance(*probability))
+                        .collect();
+                    tuning.best_count_for(&chances, limit)
+                };
+                // a pass with one now and then, so the cost of guesses is still measured
+                if count == 0 && step % PROBE_EVERY_PASSES == 0 {
+                    count = 1.min(limit);
+                }
+                if let Some(fixed) = fixed_guess_count() {
+                    count = fixed.min(limit);
+                }
+                if count > guesses.len() {
+                    guesses = mtp_ready[..count].iter().map(|(token, _)| *token).collect();
+                    guess_source = "the MTP head";
+                    let mut all_right = 1.0;
+                    for (_, probability) in &mtp_ready[..count] {
+                        all_right *= f64::from(*probability);
+                        head_promised += all_right;
+                    }
+                }
             }
             // nothing is worth guessing past the end of the text
             if let Some(end) = guesses.iter().position(|token| codec.is_end(*token)) {
@@ -1808,7 +1832,14 @@ impl NetworkCoordinator {
                 .take_while(|(row, guess)| most_likely(row) == Some(**guess))
                 .count();
             let head_token = rows.get(head_row).and_then(|row| most_likely(row));
-            let head_guesses = std::mem::take(&mut activation.mtp_tokens);
+            let head_guesses: Vec<(u32, f32)> = std::mem::take(&mut activation.mtp_tokens)
+                .into_iter()
+                .zip(
+                    std::mem::take(&mut activation.mtp_probs)
+                        .into_iter()
+                        .chain(std::iter::repeat(1.0)),
+                )
+                .collect();
             if rows.len() != guesses.len() + 1 {
                 failure = Some(Status::internal(if guesses.is_empty() {
                     "the last worker returned the logits of the wrong number of tokens"
@@ -1886,6 +1917,13 @@ impl NetworkCoordinator {
             if guess_source == "the MTP head" {
                 mtp_guessed += guesses.len();
                 mtp_kept += accepted;
+                let mut tuning = self.tuning();
+                if !done {
+                    tuning.record_head(head_promised, accepted);
+                }
+                if step > 0 {
+                    tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
+                }
             } else if guess_source != "the draft model" {
                 text_guessed += guesses.len();
                 text_kept += accepted;
@@ -1896,7 +1934,7 @@ impl NetworkCoordinator {
                     request_guesses.record(guesses.len(), accepted);
                     tuning.record_outcome(guesses.len(), accepted);
                 }
-                if step > 0 && guess_mode != GuessCacheMode::Off {
+                if step > 0 && (guess_mode != GuessCacheMode::Off || mtp_want > 0) {
                     tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
                 }
             }
@@ -2038,7 +2076,7 @@ impl NetworkCoordinator {
                 in_hops,
                 hops.join(", ")
             );
-            if guess_mode != GuessCacheMode::Off {
+            if guess_mode != GuessCacheMode::Off || mtp_want > 0 {
                 println!("guesses: {}", self.tuning().summary());
             }
         }
