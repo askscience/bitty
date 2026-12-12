@@ -328,7 +328,7 @@ fn bits_block_bytes(bits: usize) -> usize {
 
 /// Hidden states in 3 or 2 bits. With so few levels none is spent on zero: the `2^bits`
 /// levels are spread evenly from minus the largest magnitude of the block to plus it.
-fn f32_to_bits(values: &[f32], bits: usize) -> Vec<u8> {
+pub fn f32_to_bits(values: &[f32], bits: usize) -> Vec<u8> {
     let top = ((1u32 << bits) - 1) as f32;
     let mut out = Vec::with_capacity(values.len() / Q8_BLOCK * bits_block_bytes(bits));
     for block in values.chunks(Q8_BLOCK) {
