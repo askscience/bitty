@@ -336,11 +336,16 @@ been seen to pick a relay on the other side of the ocean.
 
 A cluster can also have relays of its own: `BITTY_RELAYS=https://relay.example/`
 (URLs separated by commas) in the leader's `~/.bitty/env`. The leader hands them
-to every node with the registration and the heartbeats; each node adds them to
-its relays and iroh sits it behind the nearest, so a relay farther than the
-public one changes nothing, and if it goes away the nodes fall back on the
-others. The log says `bitty: the cluster relay URL is one of this node's
-relays`. Such a relay is the `iroh-relay` server of the same iroh version
+to every node with the registration and the heartbeats, and each node sits
+behind them in place of the public relays: iroh would not choose them by
+itself, since it times the public relays over UDP and a relay behind a web
+server only over HTTPS, and moves only to a relay a third nearer. The log says
+`bitty: this node sits behind the cluster relay URL`. Every 30 s the node
+checks that a cluster relay takes a connection; after three misses in a row
+the public relays come back (`no cluster relay answers`). On the test ring,
+two endpoints that could only meet through a relay passed 2 MB at 118 KB a
+second through the public relay of Frankfurt (round trip 178 ms) and at 1.6 MB
+a second through the cluster's own (80 ms). Such a relay is the `iroh-relay` server of the same iroh version
 (`cargo install iroh-relay --version 0.98.0 --features server`), which can sit
 behind a web server that serves `/relay` and `/ping` with its certificate, and
 should let in only the nodes of the cluster (`[access] allowlist` with their

@@ -3057,7 +3057,10 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
             BITTY_WORKER_ALPN.to_vec(),
         ]);
     if let Some(relay) = nearest_relay().await {
+        let _ = PUBLIC_RELAYS.set(vec![relay.clone()]);
         builder = builder.relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay)));
+    } else {
+        let _ = PUBLIC_RELAYS.set(iroh::defaults::prod::default_relay_map().urls());
     }
     if let Some(transport) = quic_transport() {
         builder = builder.transport_config(transport);
@@ -3090,13 +3093,18 @@ static NODE_ENDPOINT: std::sync::OnceLock<Endpoint> = std::sync::OnceLock::new()
 /// The relays already added to it.
 static ADDED_RELAYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Adds the relays of the cluster to this node's own. iroh measures every relay it knows and
-/// sits behind the nearest, so a relay farther than the public one changes nothing, and if it
-/// goes away the node falls back on the others.
+/// The public relays this node started with, to fall back on.
+static PUBLIC_RELAYS: std::sync::OnceLock<Vec<iroh::RelayUrl>> = std::sync::OnceLock::new();
+
+/// Puts this node behind the relays of the cluster, in place of the public ones. iroh would not
+/// choose them by itself: it times the public relays over UDP and a relay behind a web server
+/// only over HTTPS, which looks slower, and it moves only to a relay a third nearer. While
+/// none of the cluster relays answers, the public ones come back.
 async fn use_relays(relays: &[String]) {
     let Some(endpoint) = NODE_ENDPOINT.get() else {
         return;
     };
+    let mut fresh = Vec::new();
     for relay in relays {
         {
             let mut added = ADDED_RELAYS.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -3109,12 +3117,73 @@ async fn use_relays(relays: &[String]) {
             Ok(url) => {
                 // no QUIC address discovery: the relay is served over HTTPS only
                 let config = Arc::new(iroh::RelayConfig::new(url.clone(), None));
-                endpoint.insert_relay(url, config).await;
-                eprintln!("bitty: the cluster relay {relay} is one of this node's relays");
+                endpoint.insert_relay(url.clone(), config).await;
+                fresh.push(url);
             }
             Err(err) => eprintln!("bitty: the cluster relay {relay} is not a URL: {err}"),
         }
     }
+    if fresh.is_empty() || ADDED_RELAYS.lock().map(|added| added.len()).unwrap_or(0) > fresh.len() {
+        // the watch already runs for the earlier ones
+        return;
+    }
+    let endpoint = endpoint.clone();
+    tokio::spawn(async move {
+        let public = PUBLIC_RELAYS.get().cloned().unwrap_or_default();
+        let mut set_aside: Vec<(iroh::RelayUrl, Arc<iroh::RelayConfig>)> = Vec::new();
+        let mut misses = 0u32;
+        loop {
+            let mut answering = None;
+            for url in &fresh {
+                if relay_answers(url).await {
+                    answering = Some(url.clone());
+                    break;
+                }
+            }
+            match answering {
+                Some(url) => {
+                    misses = 0;
+                    if set_aside.is_empty() {
+                        for relay in &public {
+                            if let Some(config) = endpoint.remove_relay(relay).await {
+                                set_aside.push((relay.clone(), config));
+                            }
+                        }
+                        if !set_aside.is_empty() {
+                            eprintln!("bitty: this node sits behind the cluster relay {url}");
+                        }
+                    }
+                }
+                None => {
+                    misses += 1;
+                    if misses >= 3 && !set_aside.is_empty() {
+                        for (relay, config) in set_aside.drain(..) {
+                            endpoint.insert_relay(relay, config).await;
+                        }
+                        eprintln!(
+                            "bitty: no cluster relay answers; this node goes back to the public relays"
+                        );
+                    }
+                }
+            }
+            sleep(Duration::from_secs(30)).await;
+        }
+    });
+}
+
+/// Whether a relay takes a connection on its port.
+async fn relay_answers(url: &iroh::RelayUrl) -> bool {
+    let Some(host) = url.host_str().map(|host| host.trim_end_matches('.').to_string()) else {
+        return false;
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    for _ in 0..2 {
+        let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+        if let Ok(Ok(_)) = timeout(Duration::from_secs(3), connect).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// The relay this node sits behind when a peer cannot reach it straight. iroh picks one of its
