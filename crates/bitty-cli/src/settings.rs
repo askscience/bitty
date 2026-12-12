@@ -53,9 +53,35 @@ impl BittySettings {
         self.data_dir.join("config.toml")
     }
 
+    /// Writes the settings beside and renames them over the file: another bitty command that
+    /// reads them at the same moment never finds the file empty, takes the defaults and
+    /// writes those back, which forgot the active cluster.
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
-        std::fs::write(self.path(), self.to_toml())
+        let path = self.path();
+        let text = self.to_toml();
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(format!(".{}.new", std::process::id()));
+        let beside = std::path::PathBuf::from(beside);
+        std::fs::write(&beside, text)?;
+        // on Windows a reader holding the file open makes the rename fail for a moment
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&beside, &path) {
+                Ok(()) => return Ok(()),
+                Err(_) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&beside);
+                    return Err(err);
+                }
+            }
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -211,5 +237,28 @@ mod tests {
         assert_eq!(unquote(r#""\\\\server\\share""#), r"\\server\share");
         assert_eq!(unquote(r#""say \"hi\"""#), r#"say "hi""#);
         assert_eq!(unquote("12"), "12");
+    }
+
+    #[test]
+    fn a_command_reading_while_another_saves_keeps_the_active_cluster() {
+        let dir = std::env::temp_dir().join(format!("bitty-settings-{}", std::process::id()));
+        let mut settings = BittySettings::defaults(dir.clone());
+        settings.active_cluster = "iroh://example".into();
+        settings.save().unwrap();
+        let writer = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                for round in 0..300 {
+                    let mut settings = BittySettings::load(dir.clone());
+                    settings.default_num_predict = 100 + round % 2;
+                    settings.save().unwrap();
+                }
+            })
+        };
+        for _ in 0..300 {
+            assert_eq!(BittySettings::load(dir.clone()).active_cluster, "iroh://example");
+        }
+        writer.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
