@@ -957,7 +957,9 @@ async fn run_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>
         &settings.data_dir,
         format!("starting api server on {}", settings.api_host),
     )?;
-    server::serve(settings)
+    let node = resolve_cluster_node("", config.data_dir.as_deref())?;
+    let backend = ApiBackend::open(&node).await?;
+    server::serve(settings, backend).await
 }
 
 async fn run_setup(config: DataDirConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -2199,6 +2201,7 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
             pipeline: config.options.pipeline,
             wire: config.options.wire.clone(),
             conversation: config.options.conversation.clone(),
+            messages: Vec::new(),
         };
         let show = |response: GenerateResponse| {
             for token in response.tokens {
@@ -2238,6 +2241,7 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
                 pipeline: config.options.pipeline,
                 wire: config.options.wire.clone(),
                 conversation: config.options.conversation.clone(),
+                messages: Vec::new(),
             },
             config.options.cluster_token.as_deref().unwrap_or_default(),
         ))
@@ -2251,6 +2255,76 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
         }
     }
     Ok(())
+}
+
+/// The way to the leader of the API server (`bitty serve`), opened once and shared by every
+/// request it serves.
+enum ApiBackend {
+    Iroh(Arc<IrohSchedulerClient>),
+    Tcp { endpoint: String, token: String },
+}
+
+impl ApiBackend {
+    async fn open(node: &str) -> Result<Self, String> {
+        if let Some(target) = iroh_transport::parse_iroh_target(node) {
+            let endpoint = start_iroh_client(target.endpoint_addr.is_empty())
+                .await
+                .map_err(|err| err.to_string())?;
+            return Ok(Self::Iroh(Arc::new(IrohSchedulerClient::new(
+                endpoint,
+                target.endpoint_addr,
+                target.token.unwrap_or_default(),
+            ))));
+        }
+        Ok(Self::Tcp {
+            endpoint: normalize_endpoint(node),
+            token: token_from_join(Some(node)).unwrap_or_default(),
+        })
+    }
+
+    /// One answer of the cluster: each token is handed to `each` as it comes.
+    async fn generate(
+        &self,
+        request: GenerateRequest,
+        mut each: impl FnMut(bitty_protocol::pb::TokenOutput) + Send,
+    ) -> Result<(), String> {
+        match self {
+            Self::Iroh(client) => {
+                let streamed = client
+                    .request_stream(SCHEDULER_GENERATE_STREAM, &request, |response: GenerateResponse| {
+                        response.tokens.into_iter().for_each(&mut each)
+                    })
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if !streamed {
+                    let response: GenerateResponse = client
+                        .request(SCHEDULER_GENERATE, &request)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    response.tokens.into_iter().for_each(each);
+                }
+                Ok(())
+            }
+            Self::Tcp { endpoint, token } => {
+                let mut client = CoordinatorServiceClient::connect(endpoint.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let mut stream = client
+                    .generate(request_with_token(request, token))
+                    .await
+                    .map_err(|status| bitty_protocol::worker_client::status_text(&status))?
+                    .into_inner();
+                while let Some(token) = stream
+                    .message()
+                    .await
+                    .map_err(|status| bitty_protocol::worker_client::status_text(&status))?
+                {
+                    each(token);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 async fn run_chat(config: ChatConfig) -> Result<(), Box<dyn std::error::Error>> {

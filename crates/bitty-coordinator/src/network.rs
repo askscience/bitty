@@ -1551,6 +1551,22 @@ impl NetworkCoordinator {
             tokens
         } else if !request.prompt_tokens.is_empty() {
             request.prompt_tokens
+        } else if !request.messages.is_empty() {
+            let bytes: usize = request.messages.iter().map(|m| m.content.len()).sum();
+            if bytes > bitty_protocol::validation::MAX_PROMPT_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "the conversation exceeds {} bytes",
+                    bitty_protocol::validation::MAX_PROMPT_BYTES
+                )));
+            }
+            let messages: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .map(|message| (message.role.as_str(), message.content.as_str()))
+                .collect();
+            codec
+                .chat_tokens(&messages, request.thinking)
+                .map_err(text_error)?
         } else if request.raw {
             codec.tokenize(&request.prompt).map_err(text_error)?
         } else {

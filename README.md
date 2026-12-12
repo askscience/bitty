@@ -481,53 +481,66 @@ metadata or ignored with development-friendly behavior.
 
 ## HTTP API
 
-Start the API server:
+`bitty serve` answers in the style of OpenAI and Ollama, with the cluster behind it: every
+request goes to the leader of the cluster this machine belongs to, like `bitty chat`.
 
 ```bash
 bitty serve
 ```
 
-Default address:
-
-```text
-http://127.0.0.1:11435
-```
-
-Ollama-style endpoints:
-
-- `POST /api/generate`
-- `POST /api/chat`
-- `GET /api/tags`
-- `POST /api/show`
-- `POST /api/pull`
+Default address: `http://127.0.0.1:11435`, so OpenAI clients use the base URL
+`http://127.0.0.1:11435/v1`.
 
 OpenAI-compatible endpoints:
 
-- `GET /v1/models`
-- `POST /v1/chat/completions`
-- `POST /v1/completions`
+- `GET /v1/models`: the cluster's model first, then the ones installed here
+- `POST /v1/chat/completions`: the whole conversation (`system`, `user`, `assistant`) goes
+  through the model's chat template; `content` can be text or a list of text parts
+- `POST /v1/completions`: the prompt as it is, without the chat template
 
-List models:
+Ollama-style endpoints: `POST /api/chat`, `POST /api/generate`, `GET /api/tags`,
+`POST /api/show`, `GET /api/version`.
+
+What a request can set:
+
+- `stream`: OpenAI answers stream only when asked (`data: {...}` lines, then
+  `data: [DONE]`); Ollama answers stream unless `"stream": false` (one JSON object per line)
+- `max_tokens` / `max_completion_tokens` (Ollama: `options.num_predict`): without it the
+  answer goes on until the model ends it
+- `temperature` (default 0.7), `top_p`, `top_k`, `seed`
+- `stop`: text or a list; the answer is cut before the first one
+- `think` (Ollama style): let the model reason first
+
+Several requests are served at once. A client that closes the connection stops its answer.
+
+The server listens only on this machine. To reach it from other machines, set a key and a
+public address; requests then need `Authorization: Bearer <key>`:
 
 ```bash
-curl http://127.0.0.1:11435/v1/models
+BITTY_API_KEY=some-secret bitty serve --host 0.0.0.0:11435
 ```
 
-Generate text:
+Without `BITTY_API_KEY`, `bitty serve` refuses an address other than loopback.
 
-```bash
-curl http://127.0.0.1:11435/api/generate \
-  -H 'content-type: application/json' \
-  -d '{"model":"bitnet-b1.58","prompt":"Hello"}'
-```
-
-OpenAI-compatible chat:
+Examples:
 
 ```bash
 curl http://127.0.0.1:11435/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"bitnet-b1.58","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:11435/v1", api_key="bitty")
+answer = client.chat.completions.create(
+    model="qwen4-35b-a3b",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(answer.choices[0].message.content)
+```
+
+`usage.prompt_tokens` is always 0: the leader counts the prompt, the server does not see it.
 
 ## Distributed Mode
 

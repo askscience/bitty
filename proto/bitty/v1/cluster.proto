@@ -145,6 +145,15 @@ message GenerateRequest {
   // said before, and the workers go on from where they stopped instead of reading it all
   // again. Empty for a request on its own.
   string conversation = 14;
+  // A whole conversation for the model's chat template (an OpenAI-style client sends one);
+  // when set, it is read in place of `prompt`.
+  repeated ChatMessage messages = 15;
+}
+
+message ChatMessage {
+  // system, user or assistant
+  string role = 1;
+  string content = 2;
 }
 
 message GenerateResponse {
