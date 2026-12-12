@@ -3016,6 +3016,31 @@ impl IrohNode {
     }
 }
 
+/// The QUIC settings of every link. QUIC starts a connection with a window of about 14 KB
+/// and spreads what it sends over the round trip, so a link through a relay 200 ms away
+/// carried about 90 KB a second: a pass with two more guesses cost 400 ms more, and a short
+/// prompt seconds. A token's traffic never grows that window, it is too little to fill it,
+/// so it stays that small. Starting from a bigger window lets a pass go out at once.
+/// `BITTY_QUIC_WINDOW` sets it in KB, 0 keeps the default of QUIC.
+fn quic_transport() -> Option<iroh::endpoint::QuicTransportConfig> {
+    let kb = std::env::var("BITTY_QUIC_WINDOW")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_QUIC_WINDOW_KB);
+    if kb == 0 {
+        return None;
+    }
+    let mut cubic = noq_proto::congestion::CubicConfig::default();
+    cubic.initial_window(kb * 1024);
+    Some(
+        iroh::endpoint::QuicTransportConfig::builder()
+            .congestion_controller_factory(std::sync::Arc::new(cubic))
+            .build(),
+    )
+}
+
+const DEFAULT_QUIC_WINDOW_KB: u64 = 512;
+
 async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::error::Error>> {
     let secret_key = load_or_create_iroh_secret(data_dir)?;
     let mut builder = Endpoint::builder(presets::N0)
@@ -3026,6 +3051,9 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
         ]);
     if let Some(relay) = nearest_relay().await {
         builder = builder.relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay)));
+    }
+    if let Some(transport) = quic_transport() {
+        builder = builder.transport_config(transport);
     }
     // a fixed port, to forward on the router of a strict NAT
     if let Some(port) = std::env::var("BITTY_PORT")

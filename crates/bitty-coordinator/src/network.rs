@@ -379,6 +379,15 @@ fn chain_wanted() -> bool {
         .unwrap_or(true)
 }
 
+/// The request the leader sends through the ring when it is ready (see `warm_up`).
+const WARM_UP_REQUEST: &str = "bitty-warm-up";
+
+/// Words of several languages, numbers and code, so that the first token reaches many
+/// experts of every layer.
+const WARM_UP_TEXT: &str = "Hello! Ciao, come stai? Bonjour, ça va? Hola, ¿qué tal? Guten Tag. \
+1, 2, 3, 42, 3.14, 2026. fn main() { println!(\"ok\"); } def f(x): return x * 2. \
+The weather is nice today; il gatto dorme sul divano; la capital de Francia es París.";
+
 /// How long the coordinator waits for a token that is going from worker to worker.
 /// `BITTY_CHAIN_TIMEOUT_SECS` changes it. It has to cover a long prompt on slow machines.
 fn chain_timeout() -> Duration {
@@ -730,6 +739,7 @@ impl NetworkCoordinator {
                                     println!("{}", err.message());
                                 }
                             }
+                            self.warm_up().await;
                         }
                         Err(err) => {
                             println!(
@@ -893,6 +903,28 @@ impl NetworkCoordinator {
         let profiles = self.registry.lock().await.profiles();
         self.place_head(&mut assignments, &profiles);
         Ok(assignments)
+    }
+
+    /// One token through the ring as soon as it is ready, so that the nodes read their weights
+    /// from the disk and the links open before somebody asks: after an update the first
+    /// request waited 10 s for that, the next ones 5. The text touches many experts of every
+    /// layer. Its answer is not kept with the others, and the time of its passes is not counted.
+    async fn warm_up(&self) {
+        let started = Instant::now();
+        let request = ProtoGenerateRequest {
+            request_id: WARM_UP_REQUEST.to_string(),
+            prompt: WARM_UP_TEXT.to_string(),
+            max_new_tokens: 1,
+            draft_tokens: -1,
+            ..Default::default()
+        };
+        match self.remote_generate_tokens(request, None).await {
+            Ok(_) => println!(
+                "the ring went through a first token in {:.1}s",
+                started.elapsed().as_secs_f64()
+            ),
+            Err(err) => println!("the first token through the ring failed: {}", err.message()),
+        }
     }
 
     /// Opens the head of the model on the leader, once.
@@ -2428,8 +2460,10 @@ impl NetworkCoordinator {
         }
 
         if guess_mode == GuessCacheMode::All && text_tokens.len() > prompt_len {
-            self.remember_answer(&text_tokens[..prompt_len], &text_tokens[prompt_len..])
-                .await;
+            if request_id != WARM_UP_REQUEST {
+                self.remember_answer(&text_tokens[..prompt_len], &text_tokens[prompt_len..])
+                    .await;
+            }
         }
 
         for line in &trace_lines {

@@ -354,6 +354,19 @@ hand-overs, ms per pass: bitty-bb92b6b6 to bitty-cc7192e8 (direct 4 ms): 6, the 
 "the prompt" is the hand-over of the whole prompt, where the size of the state
 counts more than the round trip.
 
+QUIC starts a connection with a window of about 14 KB and spreads what it sends
+over the round trip, and the few KB of a token never make that window grow. On a
+link through a relay 200 ms away that is about 90 KB a second: a pass with two
+more guesses took 400 ms more, and a short prompt seconds on every link. So every
+node starts its links with a window of 512 KB; `BITTY_QUIC_WINDOW` sets it in KB,
+`0` keeps the default of QUIC.
+
+When the workers are ready the leader sends one token through the ring by
+itself, so that the nodes read their weights from the disk and the links open
+before the first request: after an update that request waited 10 s, the next
+ones 5. The log says `the ring went through a first token in N s`; that token
+is not kept with the answers the leader guesses from.
+
 ## The leader's rate limit
 
 The leader answers each caller at most 100 requests a second. Over iroh a
