@@ -244,6 +244,12 @@ is no longer the same wherever the model is cut: on Qwen4 cut in two, q8 kept
 three answers in six word for word and changed the others to other words of the
 same sense.
 
+The plan puts the near machines one after the other and the far ones after them,
+so each token crosses into the far ones once and back once. Near and far come
+from the round trip of the link the requests use, straight or through a relay,
+once a request has run; before that, from the time each machine measures to
+register.
+
 `BITTY_ALL_NODES=1` on the leader does the opposite: every machine that can
 hold a layer gets some, near or far, fast or slow. It is for tests, to measure
 a ring of all the machines; a far or slow machine usually makes it slower.

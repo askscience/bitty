@@ -128,6 +128,10 @@ impl Halda {
         // the layers faster, it adds a trip. So the nodes that are near do the work, and
         // one that is far comes in only while the nearer ones cannot hold the model in the
         // memory they have free.
+        // Each token goes round the ring: with the near machines one after the other, then the
+        // far ones, it crosses into the far ones once and back once, where the order of speed
+        // alone can go back and forth. The fastest near machine stays first.
+        ranked.sort_by_key(|node| node.network_rtt_ms >= NEAR_MS);
         let mut far = ranked
             .iter()
             .filter(|node| node.network_rtt_ms >= NEAR_MS)
@@ -673,6 +677,30 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    #[test]
+    fn the_near_machines_come_one_after_the_other_before_the_far_ones() {
+        // four machines that all have to work, the faster ones far
+        let nodes = vec![
+            linked(cpu_node(0, 16, 6), 0.5),
+            linked(cpu_node(1, 32, 6), 200.0),
+            linked(cpu_node(2, 8, 6), 3.0),
+            linked(cpu_node(3, 32, 6), 180.0),
+        ];
+        let assignments = Halda::new(SchedulerConfig::default()).assign(&nodes, &big_layers()).unwrap();
+        let order: Vec<f64> = assignments
+            .iter()
+            .map(|assignment| {
+                nodes
+                    .iter()
+                    .find(|node| node.node_id == assignment.node_id)
+                    .unwrap()
+                    .network_rtt_ms
+            })
+            .collect();
+        let far_from = order.iter().position(|rtt| *rtt >= NEAR_MS).unwrap_or(order.len());
+        assert!(order[far_from..].iter().all(|rtt| *rtt >= NEAR_MS), "{order:?}");
     }
 
     #[test]

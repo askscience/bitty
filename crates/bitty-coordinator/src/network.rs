@@ -67,6 +67,10 @@ pub struct NetworkCoordinator {
     /// The bytes of the head in the leader's model file, `None` when the file has no head:
     /// looked at once.
     head_file: Arc<std::sync::OnceLock<Option<u64>>>,
+    /// The round trip of the link to each worker as the requests found it: what the tokens
+    /// cross. The time a worker measures to register can be far off (a machine next door
+    /// read 135 ms, its link 3 ms), and the plan keeps near machines together on this.
+    link_rtts: Arc<std::sync::Mutex<HashMap<NodeId, f64>>>,
     /// The worker that runs beside this coordinator, on the same machine.
     local_node: Option<NodeId>,
     /// The lower quantizations of the model the nodes can fetch, with their size against the
@@ -418,6 +422,7 @@ impl NetworkCoordinator {
             draft: Arc::default(),
             head: Arc::default(),
             head_file: Arc::default(),
+            link_rtts: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
             first_stage_layers: 1,
@@ -1024,9 +1029,17 @@ impl NetworkCoordinator {
     }
 
     async fn planned_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {
-        let profiles = self.registry.lock().await.profiles();
+        let mut profiles = self.registry.lock().await.profiles();
         if profiles.is_empty() {
             return Ok(Vec::new());
+        }
+        {
+            let rtts = self.link_rtts.lock().unwrap_or_else(|poison| poison.into_inner());
+            for profile in &mut profiles {
+                if let Some(rtt) = rtts.get(&profile.node_id) {
+                    profile.network_rtt_ms = *rtt;
+                }
+            }
         }
 
         let started = Instant::now();
@@ -2155,6 +2168,14 @@ impl NetworkCoordinator {
             .await;
         }
 
+        {
+            let mut rtts = self.link_rtts.lock().unwrap_or_else(|poison| poison.into_inner());
+            for (assignment, client) in assignments.iter().zip(&worker_clients) {
+                if let Some(rtt) = client.link_rtt_ms() {
+                    rtts.insert(assignment.node_id.clone(), rtt);
+                }
+            }
+        }
         if head_here {
             let (head, request) = (self.head.clone(), run_id.clone());
             let _ = tokio::task::spawn_blocking(move || {

@@ -202,6 +202,24 @@ impl IrohWorkerClient {
     }
 }
 
+impl WorkerRpcClient {
+    /// The round trip of the path the connection to the worker uses now, when it is known:
+    /// straight or through a relay, what the tokens of a request will cross.
+    pub fn link_rtt_ms(&self) -> Option<f64> {
+        match self {
+            Self::Tcp { .. } => None,
+            Self::Iroh(client) => client.connection.as_ref().and_then(|connection| {
+                connection
+                    .paths()
+                    .into_iter()
+                    .find(|path| path.is_selected())
+                    .and_then(|path| path.rtt())
+                    .map(|rtt| rtt.as_secs_f64() * 1000.0)
+            }),
+        }
+    }
+}
+
 impl IrohWorkerClient {
     /// Says in the log whether the worker is reached straight or through a relay, each time
     /// that changes. Through a relay every token crosses a server far away, which can cost
