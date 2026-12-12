@@ -226,6 +226,19 @@ fn died(child: &mut Child, last_output: &Mutex<Vec<u8>>, err: &io::Error) -> Sta
     ))
 }
 
+/// The MTP head guesses among the first this many tokens of the vocabulary, and the control
+/// ones: a smaller share of the output matrix makes each guess cheaper. Token ids of a BPE
+/// vocabulary come about in the order of their frequency, so the first ones are the common
+/// ones. `BITTY_MTP_VOCAB` changes it, 0 lets the head choose among all.
+pub fn mtp_vocab() -> u32 {
+    std::env::var("BITTY_MTP_VOCAB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_MTP_VOCAB)
+}
+
+const DEFAULT_MTP_VOCAB: u32 = 65536;
+
 impl StageProcess {
     /// Starts the engine and waits until its weights are loaded.
     pub fn spawn(config: &StageProcessConfig) -> Result<Self, StageProcessError> {
@@ -262,6 +275,10 @@ impl StageProcess {
         }
         if config.mtp {
             command.arg("--mtp");
+            let vocab = mtp_vocab();
+            if vocab > 0 {
+                command.arg("--mtp-vocab").arg(vocab.to_string());
+            }
         }
         if config.no_head {
             command.arg("--no-head");

@@ -389,6 +389,30 @@ kept on this ring so far. On a relay where each guess makes a pass much longer
 only sure guesses go; on a fast link all of them do. A request that wants no
 guesses (`--no-draft`) leaves the head out of the work.
 
+Each guess runs the MTP block and then the output matrix over the whole
+vocabulary of 248k tokens, which is most of its cost. `--mtp-vocab N` makes the
+head guess only among the first N tokens and the control ones: at start the
+stage copies their rows of the output matrix (about 135 MB for 65k tokens in
+Q4) and the MTP graph multiplies by that copy, the other tokens staying far
+below. Token ids of a BPE vocabulary come about in the order of their merges,
+so the first ones are the common ones. The token the leader chooses still comes
+from the whole vocabulary, so the text does not change, only some guesses.
+Measured on the whole Qwen4 on one machine, an Italian answer of 96 tokens with
+3 guesses a pass:
+
+| guesses among | MTP time a pass | guesses kept |
+|---|---|---|
+| all 248k | 78.5 ms | 53 of 120 |
+| 65k | 29.7 ms | 52 of 121 |
+| 32k | | 42 of 153 |
+| 16k | | 45 of 137 |
+
+Below 65k the head sees fewer of the tokens that come next and, with fewer to
+share the probability, is surer than it should be: more guesses go and fewer
+are right. The leader starts the head with `--mtp-vocab 65536`;
+`BITTY_MTP_VOCAB` changes it, 0 lets the head guess among all.
+`BITTY_STAGE_MTP_TIMES=1` makes the stage print the time of its guesses.
+
 ## The head on the leader
 
 The planner puts the fastest machine first and the slowest last, so the head of

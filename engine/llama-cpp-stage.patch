@@ -350,10 +350,10 @@ index 0000000..05d762d
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/examples/stage-server/stage-server.cpp b/examples/stage-server/stage-server.cpp
 new file mode 100644
-index 0000000..7748db1
+index 0000000..de9e659
 --- /dev/null
 +++ b/examples/stage-server/stage-server.cpp
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,948 @@
 +// Stage server: serves one layer range of the model to a parent process over stdin/stdout.
 +//
 +//   bitty-stage -m model.gguf --start 8 --end 16 [-t threads] [--ctx 4096] [--sessions 4] [--batch 512]
@@ -425,6 +425,7 @@ index 0000000..7748db1
 +#include "llama.h"
 +#include "gguf.h"
 +
++#include <chrono>
 +#include <algorithm>
 +#include <cerrno>
 +#include <cstdint>
@@ -643,6 +644,18 @@ index 0000000..7748db1
 +        uint32_t count = 0;
 +        const size_t at = guesses.size();
 +        guesses.resize(at + 4);
++        const auto mtp_started = std::chrono::steady_clock::now();
++        struct mtp_clock {
++            std::chrono::steady_clock::time_point started;
++            ~mtp_clock() {
++                static const bool on = getenv("BITTY_STAGE_MTP_TIMES") != nullptr;
++                static double total_ms = 0.0;
++                static long   calls    = 0;
++                if (!on) return;
++                total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++                if (++calls % 20 == 0) fprintf(stderr, "bitty-stage: MTP guesses %.1f ms a pass over %ld passes\n", total_ms / calls, calls);
++            }
++        } mtp_timer { mtp_started };
 +        for (int i = 0; i < want; ++i) {
 +            llama_batch_ext_clear(dft_batch);
 +            const int32_t idx = llama_batch_ext_add_token(dft_batch, s.seq, id);
@@ -857,6 +870,7 @@ index 0000000..7748db1
 +    bool        list_devices = false;
 +    bool        round_f16 = false;
 +    bool        mtp = false;
++    int         mtp_vocab = 0; // the MTP head guesses among the first N tokens only (0: all)
 +    bool        no_head = false;
 +
 +    for (int i = 1; i < argc; ++i) {
@@ -896,6 +910,7 @@ index 0000000..7748db1
 +        else if (a == "--top-logits") srv.top_logits = atoi(argv[++i]);
 +        else if (a == "--rollback") srv.rollback   = atoi(argv[++i]);
 +        else if (a == "--mtp-p-min") srv.mtp_p_min = (float) atof(argv[++i]);
++        else if (a == "--mtp-vocab") mtp_vocab = atoi(argv[++i]);
 +        else {
 +            fprintf(stderr, "unknown argument %s\n", a.c_str());
 +            return 2;
@@ -998,6 +1013,12 @@ index 0000000..7748db1
 +    llama_set_abort_callback(srv.ctx, guess_stopped, nullptr);
 +
 +    if (mtp && srv.last && llama_model_n_layer_nextn(srv.model) > 0) {
++        if (mtp_vocab > 0) {
++            const int32_t kept = llama_model_set_mtp_vocab(srv.model, mtp_vocab);
++            if (kept > 0) {
++                fprintf(stderr, "bitty-stage: the MTP head guesses among %d tokens\n", kept);
++            }
++        }
 +        llama_context_params dparams = cparams;
 +        dparams.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
 +        dparams.n_rs_seq   = 0;
@@ -1282,7 +1303,7 @@ index 0000000..7748db1
 +    return 0;
 +}
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee6..43c8db3 100644
+index b4a6ee6..db1b814 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -365,6 +365,21 @@ extern "C" {
@@ -1307,6 +1328,18 @@ index b4a6ee6..43c8db3 100644
      };
  
      struct llama_sampler_seq_config {
+@@ -602,6 +617,11 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
++
++    // The MTP head chooses only among the first n_first tokens and the control ones: a copy of
++    // their rows of the output matrix makes its guesses cheaper. Returns the size of that set,
++    // 0 when it was not made (n_first <= 0, no output matrix, or one outside host memory).
++    LLAMA_API int32_t llama_model_set_mtp_vocab(struct llama_model * model, int32_t n_first);
+     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 8b8c27c..e7423a8 100644
 --- a/src/llama-graph.cpp
@@ -1440,7 +1473,7 @@ index bc93fe5..419775b 100644
      // note: inlined on purpose for performance reasons
      // TODO: think of a better place for this function
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 57d3a03..a192604 100644
+index 57d3a03..336ea4f 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1813,6 +1813,37 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
@@ -1527,8 +1560,72 @@ index 57d3a03..a192604 100644
      };
  
      return result;
+@@ -3758,6 +3800,47 @@ int32_t llama_model_n_layer(const llama_model * model) {
+     return model->hparams.n_layer();
+ }
+ 
++int32_t llama_model_set_mtp_vocab(llama_model * model, int32_t n_first) {
++    ggml_tensor * out = model->output;
++    if (n_first <= 0 || !out || !out->buffer || !out->data || !ggml_backend_buffer_is_host(out->buffer)) {
++        return 0;
++    }
++    const int64_t n_vocab = out->ne[1];
++    std::vector<int32_t> ids;
++    for (int64_t t = 0; t < n_vocab; ++t) {
++        const llama_token token = (llama_token) t;
++        if (t < n_first || model->vocab.is_control(token) || model->vocab.is_eog(token)) {
++            ids.push_back((int32_t) t);
++        }
++    }
++    if ((int64_t) ids.size() >= n_vocab) {
++        return 0;
++    }
++    ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    if (!ctx) {
++        return 0;
++    }
++    ggml_tensor * rows = ggml_new_tensor_2d(ctx, out->type, out->ne[0], (int64_t) ids.size());
++    ggml_tensor * idx  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) ids.size());
++    ggml_set_name(rows, "output_mtp.weight");
++    ggml_set_name(idx,  "output_mtp.ids");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
++    if (!buf) {
++        ggml_free(ctx);
++        return 0;
++    }
++    for (size_t i = 0; i < ids.size(); ++i) {
++        memcpy((char *) rows->data + i*rows->nb[1], (const char *) out->data + (size_t) ids[i]*out->nb[1], out->nb[1]);
++    }
++    memcpy(idx->data, ids.data(), ids.size()*sizeof(int32_t));
++    model->ctx_mtp_vocab.reset(ctx);
++    model->buf_mtp_vocab.reset(buf);
++    model->output_mtp     = rows;
++    model->output_mtp_ids = idx;
++    return (int32_t) ids.size();
++}
++
+ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+     return model->hparams.n_layer_nextn;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 17d2c03..111de5f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -856,6 +856,11 @@ struct llama_model {
+     struct ggml_tensor * output_norm_b   = nullptr;
+     struct ggml_tensor * output          = nullptr;
+     struct ggml_tensor * output_b        = nullptr;
++    // the rows of `output` the MTP head chooses among, and their token ids (llama_model_set_mtp_vocab)
++    struct ggml_tensor * output_mtp      = nullptr;
++    struct ggml_tensor * output_mtp_ids  = nullptr;
++    ggml_context_ptr        ctx_mtp_vocab;
++    ggml_backend_buffer_ptr buf_mtp_vocab;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+     // NextN/MTP model-level projections
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 29950e3..d6d4098 100644
+index 29950e3..b0a5e2d 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -184,21 +184,49 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -1690,6 +1787,26 @@ index 29950e3..d6d4098 100644
      // the MTP head reads the hc-wide residual, before the final mixer
      res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
      cb(res->t_h_nextn, "h_nextn", -1);
+@@ -678,7 +744,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    if (model.output_mtp) {
++        // only the rows of the frequent tokens: the others stay far below them
++        const int64_t n_vocab = model.output->ne[1];
++        ggml_tensor * some = build_lora_mm(model.output_mtp, cur);            // [k, t]
++        const int64_t n_out = some->ne[1];
++        ggml_tensor * all  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_out, n_vocab), -1e30f);
++        ggml_tensor * rows = ggml_cont(ctx0, ggml_transpose(ctx0, some));     // [t, k]
++        all = ggml_set_rows(ctx0, all, rows, model.output_mtp_ids);         // [t, n_vocab]
++        cur = ggml_cont(ctx0, ggml_transpose(ctx0, all));                   // [n_vocab, t]
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
 index be2103b..ec4dcfd 100644
 --- a/tests/test-llama-archs.cpp
