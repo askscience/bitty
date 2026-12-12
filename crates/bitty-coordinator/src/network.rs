@@ -371,6 +371,18 @@ fn pipeline_wanted() -> bool {
         .unwrap_or(false)
 }
 
+/// `BITTY_RELAYS`: relays of the cluster besides the public ones, as URLs separated by
+/// commas. The leader hands them to every node with the heartbeats; each node adds them to
+/// its own and sits behind the nearest.
+pub fn cluster_relays() -> Vec<String> {
+    std::env::var("BITTY_RELAYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|relay| relay.trim().to_string())
+        .filter(|relay| !relay.is_empty())
+        .collect()
+}
+
 /// `BITTY_GUESS_WIRE=q2` sends the guesses of a pass as q2 behind a q3 token: a third
 /// fewer bytes on the slow links, but the tokens chosen after a kept guess come from the
 /// lighter state. Off unless asked.
@@ -2825,6 +2837,7 @@ impl CoordinatorService for NetworkCoordinator {
             assignments: assignments.iter().map(Into::into).collect(),
             topology_epoch,
             model: self.model_name.clone().unwrap_or_default(),
+            relays: cluster_relays(),
         }))
     }
 
@@ -2850,6 +2863,7 @@ impl CoordinatorService for NetworkCoordinator {
             accepted,
             topology_epoch: self.epoch().await,
             order,
+            relays: cluster_relays(),
         }))
     }
 

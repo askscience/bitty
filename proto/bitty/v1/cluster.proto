@@ -165,6 +165,9 @@ message RegisterWorkerResponse {
   // The model the leader serves, as any node can fetch it: a name of the registry or the
   // URL of a GGUF. Empty when the leader runs a file of its own.
   string model = 3;
+  // Relays of the cluster besides the public ones (BITTY_RELAYS on the leader): each node
+  // adds them and sits behind the nearest.
+  repeated string relays = 4;
 }
 
 message HeartbeatRequest {
@@ -189,6 +192,8 @@ message HeartbeatResponse {
   // What the leader asks of the node: "logs" for a report in its next heartbeat, "restart"
   // to end so that its updater starts it again. Empty most of the time.
   string order = 3;
+  // As in RegisterWorkerResponse.
+  repeated string relays = 4;
 }
 
 message TopologyUpdate {

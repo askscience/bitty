@@ -334,6 +334,19 @@ bitty: relay https://euc1-1.relay.n0.iroh-canary.iroh.link./, 34 ms away
 `BITTY_RELAY=default` in `~/.bitty/env` leaves the choice to iroh, which has
 been seen to pick a relay on the other side of the ocean.
 
+A cluster can also have relays of its own: `BITTY_RELAYS=https://relay.example/`
+(URLs separated by commas) in the leader's `~/.bitty/env`. The leader hands them
+to every node with the registration and the heartbeats; each node adds them to
+its relays and iroh sits it behind the nearest, so a relay farther than the
+public one changes nothing, and if it goes away the nodes fall back on the
+others. The log says `bitty: the cluster relay URL is one of this node's
+relays`. Such a relay is the `iroh-relay` server of the same iroh version
+(`cargo install iroh-relay --version 0.98.0 --features server`), which can sit
+behind a web server that serves `/relay` and `/ping` with its certificate, and
+should let in only the nodes of the cluster (`[access] allowlist` with their
+endpoint ids). The public relays passed about 90-100 KB a second on every link
+of the ring of test, whatever the QUIC window.
+
 Each node also tells the leader what kind of network it is on, and `bitty
 cluster nodes` shows it under the node:
 

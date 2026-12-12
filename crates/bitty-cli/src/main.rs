@@ -499,6 +499,9 @@ async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
         .with_auth_mode(AuthMode::PreSharedToken(cluster_token.clone()));
     if let Some(iroh_node) = &iroh_node {
         worker = worker.with_iroh_endpoint(iroh_node.endpoint.clone());
+        let _ = NODE_ENDPOINT.set(iroh_node.endpoint.clone());
+        // the leader uses the relays it hands to the others
+        use_relays(&bitty_coordinator::network::cluster_relays()).await;
     }
     let worker_stats = worker.runtime_stats();
     if let Some(join) = &config.join {
@@ -1891,6 +1894,7 @@ async fn stay_registered(
                 if let Some(model) = other_model_of_the_leader(config, &registration.model) {
                     return Err(take_model_of_the_leader(config, &model).into());
                 }
+                use_relays(&registration.relays).await;
                 retry = Duration::from_secs(1);
             }
             Err(err) => {
@@ -1935,6 +1939,7 @@ async fn stay_registered(
             match response {
                 Ok(response) if response.accepted => {
                     failures = 0;
+                    use_relays(&response.relays).await;
                     match response.order.as_str() {
                         "" => {}
                         "logs" => report = node_report(config),
@@ -3078,6 +3083,38 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
         node_id,
         bound_sockets,
     })
+}
+
+/// The iroh endpoint of this node, for the relays the leader hands out.
+static NODE_ENDPOINT: std::sync::OnceLock<Endpoint> = std::sync::OnceLock::new();
+/// The relays already added to it.
+static ADDED_RELAYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds the relays of the cluster to this node's own. iroh measures every relay it knows and
+/// sits behind the nearest, so a relay farther than the public one changes nothing, and if it
+/// goes away the node falls back on the others.
+async fn use_relays(relays: &[String]) {
+    let Some(endpoint) = NODE_ENDPOINT.get() else {
+        return;
+    };
+    for relay in relays {
+        {
+            let mut added = ADDED_RELAYS.lock().unwrap_or_else(|poison| poison.into_inner());
+            if added.contains(relay) {
+                continue;
+            }
+            added.push(relay.clone());
+        }
+        match relay.parse::<iroh::RelayUrl>() {
+            Ok(url) => {
+                // no QUIC address discovery: the relay is served over HTTPS only
+                let config = Arc::new(iroh::RelayConfig::new(url.clone(), None));
+                endpoint.insert_relay(url, config).await;
+                eprintln!("bitty: the cluster relay {relay} is one of this node's relays");
+            }
+            Err(err) => eprintln!("bitty: the cluster relay {relay} is not a URL: {err}"),
+        }
+    }
 }
 
 /// The relay this node sits behind when a peer cannot reach it straight. iroh picks one of its

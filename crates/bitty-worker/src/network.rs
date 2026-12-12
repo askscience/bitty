@@ -687,6 +687,7 @@ where
             accepted: true,
             topology_epoch: update.topology_epoch,
             order: String::new(),
+            relays: Vec::new(),
         }))
     }
 
