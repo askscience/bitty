@@ -387,6 +387,13 @@ pub enum ActivationDType {
     /// Hidden states in blocks of 32 values: a little-endian f16 scale, then 16 bytes of two
     /// signed 4-bit values each, the even value in the low half. 18 bytes for 32 values.
     Q4,
+    /// Hidden states in blocks of 32 values: a little-endian f16 that is the largest magnitude
+    /// of the block, then 32 values of 3 bits, lowest bit first. A value `q` stands for
+    /// `(2q - 7) / 7` times the largest. 14 bytes for 32 values.
+    Q3,
+    /// As [`ActivationDType::Q3`] with 2 bits: `q` stands for `(2q - 3) / 3` times the
+    /// largest. 10 bytes for 32 values.
+    Q2,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -737,6 +744,8 @@ impl From<&ActivationTensor> for pb::ActivationTensor {
                 ActivationDType::TopLogitRows => "top_logit_rows",
                 ActivationDType::Q8 => "q8",
                 ActivationDType::Q4 => "q4",
+                ActivationDType::Q3 => "q3",
+                ActivationDType::Q2 => "q2",
             }
             .into(),
             payload: activation.payload.clone(),
@@ -764,6 +773,8 @@ impl TryFrom<pb::ActivationTensor> for ActivationTensor {
             "top_logit_rows" => ActivationDType::TopLogitRows,
             "q8" => ActivationDType::Q8,
             "q4" => ActivationDType::Q4,
+            "q3" => ActivationDType::Q3,
+            "q2" => ActivationDType::Q2,
             other => return Err(ProtocolConversionError::UnknownDType(other.into())),
         };
         let activation = Self {

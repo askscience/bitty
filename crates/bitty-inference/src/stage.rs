@@ -82,6 +82,8 @@ pub enum Wire {
     Plain,
     Q8,
     Q4,
+    Q3,
+    Q2,
 }
 
 impl StageOptions {
@@ -121,6 +123,8 @@ impl StageOptions {
         options.wire = match std::env::var("BITTY_WIRE").ok().as_deref().map(str::trim) {
             Some("q8") => Wire::Q8,
             Some("q4") => Wire::Q4,
+            Some("q3") => Wire::Q3,
+            Some("q2") => Wire::Q2,
             _ => Wire::Plain,
         };
         options
@@ -301,6 +305,61 @@ fn q4_to_f32_bytes(bytes: &[u8]) -> Vec<u8> {
         for byte in &block[2..] {
             out.extend_from_slice(&(signed(byte & 0x0f) * step).to_le_bytes());
             out.extend_from_slice(&(signed(byte >> 4) * step).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Bytes of a block of 32 values of `bits` bits each, after the f16 of the largest magnitude.
+fn bits_block_bytes(bits: usize) -> usize {
+    2 + Q8_BLOCK * bits / 8
+}
+
+/// Hidden states in 3 or 2 bits. With so few levels none is spent on zero: the `2^bits`
+/// levels are spread evenly from minus the largest magnitude of the block to plus it.
+fn f32_to_bits(values: &[f32], bits: usize) -> Vec<u8> {
+    let top = ((1u32 << bits) - 1) as f32;
+    let mut out = Vec::with_capacity(values.len() / Q8_BLOCK * bits_block_bytes(bits));
+    for block in values.chunks(Q8_BLOCK) {
+        let largest = half::f16::from_f32(block.iter().fold(0f32, |most, v| most.max(v.abs())));
+        out.extend_from_slice(&largest.to_le_bytes());
+        let largest = largest.to_f32();
+        let start = out.len();
+        out.resize(start + Q8_BLOCK * bits / 8, 0);
+        for (index, value) in block.iter().enumerate() {
+            let q = if largest > 0.0 {
+                ((value / largest + 1.0) * top / 2.0)
+                    .round()
+                    .clamp(0.0, top) as u32
+            } else {
+                0
+            };
+            for bit in 0..bits {
+                if q >> bit & 1 == 1 {
+                    let at = index * bits + bit;
+                    out[start + at / 8] |= 1 << (at % 8);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bits_to_f32_bytes(bytes: &[u8], bits: usize) -> Vec<u8> {
+    let top = ((1u32 << bits) - 1) as f32;
+    let size = bits_block_bytes(bits);
+    let mut out = Vec::with_capacity(bytes.len() / size * Q8_BLOCK * 4);
+    for block in bytes.chunks_exact(size) {
+        let largest = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let packed = &block[2..];
+        for index in 0..Q8_BLOCK {
+            let mut q = 0u32;
+            for bit in 0..bits {
+                let at = index * bits + bit;
+                q |= u32::from(packed[at / 8] >> (at % 8) & 1) << bit;
+            }
+            let value = (2.0 * q as f32 - top) / top * largest;
+            out.extend_from_slice(&value.to_le_bytes());
         }
     }
     out
@@ -761,6 +820,15 @@ impl LayerExecutor for StageExecutor {
                 {
                     activation.payload = q4_to_f32_bytes(&activation.payload);
                     activation.dtype = ActivationDType::F32;
+                } else if let Some(bits) = match activation.dtype {
+                    ActivationDType::Q3 => Some(3),
+                    ActivationDType::Q2 => Some(2),
+                    _ => None,
+                } {
+                    if activation.payload.len() % bits_block_bytes(bits) == 0 {
+                        activation.payload = bits_to_f32_bytes(&activation.payload, bits);
+                        activation.dtype = ActivationDType::F32;
+                    }
                 }
                 let row = hidden_size * 4;
                 if activation.dtype != ActivationDType::F32
@@ -923,6 +991,8 @@ impl LayerExecutor for StageExecutor {
             let wire = match activation.wire.as_str() {
                 "q8" => Wire::Q8,
                 "q4" => Wire::Q4,
+                "q3" => Wire::Q3,
+                "q2" => Wire::Q2,
                 "f16" => Wire::Plain,
                 _ => this.options.wire,
             };
@@ -931,6 +1001,10 @@ impl LayerExecutor for StageExecutor {
                 (ActivationDType::Q8, f32_to_q8_bytes(&values))
             } else if small && wire == Wire::Q4 {
                 (ActivationDType::Q4, f32_to_q4_bytes(&values))
+            } else if small && wire == Wire::Q3 {
+                (ActivationDType::Q3, f32_to_bits(&values, 3))
+            } else if small && wire == Wire::Q2 {
+                (ActivationDType::Q2, f32_to_bits(&values, 2))
             } else if hidden && f16 {
                 (ActivationDType::Fp16, f32_to_f16_bytes(&values))
             } else {
@@ -1077,6 +1151,35 @@ mod tests {
         assert!(super::q8_to_f32_bytes(&super::f32_to_q8_bytes(&[0.0; 32]))
             .iter()
             .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn three_and_two_bit_wires_keep_each_value_within_half_a_level() {
+        let mut values: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
+        values[40] = -900.0;
+        for bits in [3usize, 2] {
+            let bytes = super::f32_to_bits(&values, bits);
+            assert_eq!(bytes.len(), 3 * super::bits_block_bytes(bits));
+            let back: Vec<f32> = super::bits_to_f32_bytes(&bytes, bits)
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let levels = ((1u32 << bits) - 1) as f32;
+            for (a, b) in values.chunks(32).zip(back.chunks(32)) {
+                let largest = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let half_level = largest / levels * 1.01 + 1e-2;
+                for (x, y) in a.iter().zip(b) {
+                    assert!(
+                        (x - y).abs() <= half_level,
+                        "{bits} bits: {x} came back as {y}"
+                    );
+                }
+            }
+            assert!(
+                back[40] < -890.0,
+                "{bits} bits: the largest value keeps its sign"
+            );
+        }
     }
 
     #[test]

@@ -2356,8 +2356,8 @@ fn parse_node(args: &mut impl Iterator<Item = String>) -> Result<NodeConfig, Str
 fn parse_wire(args: &mut impl Iterator<Item = String>) -> Result<String, String> {
     let value = required_next(args, "--wire")?;
     match value.as_str() {
-        "q8" | "q4" | "f16" => Ok(value),
-        other => Err(format!("--wire takes q8, q4 or f16, not {other}")),
+        "q8" | "q4" | "q3" | "q2" | "f16" => Ok(value),
+        other => Err(format!("--wire takes q8, q4, q3, q2 or f16, not {other}")),
     }
 }
 
@@ -4138,7 +4138,7 @@ fn print_help() {
     println!("  bitty node --join 'iroh://INVITE' --model PATH");
     println!("  bitty node --no-iroh --join HOST:PORT --model PATH");
     println!("  bitty generate --prompt TEXT [--node TARGET] [--max-tokens N] [--temperature T]");
-    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|f16] [--cluster-token TOKEN]");
+    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|q3|q2|f16] [--cluster-token TOKEN]");
     println!("  bitty chat [MODEL] [--prompt TEXT] [--node TARGET]");
     println!("  bitty status [--node TARGET]");
     println!(

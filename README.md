@@ -334,7 +334,7 @@ Supported user-facing flags include:
 - `--think`
 - `--draft N` / `--no-draft` (a small model on the leader guesses N tokens for each pass of the ring, see `engine/README.md`)
 - `--pipeline` (the guess for the next token travels behind every token, see `engine/README.md`)
-- `--wire q8|q4|f16` (how the hidden states go from node to node: q8 is about half the bytes of f16, q4 about a quarter; the text can change a little, see `docs/install.md`)
+- `--wire q8|q4|q3|q2|f16` (how the hidden states go from node to node: q8 is about half the bytes of f16, q4 about a quarter, q3 and q2 less still; the text can change, see `docs/install.md`)
 - `--system`
 - `--template`
 - `--data-dir`
