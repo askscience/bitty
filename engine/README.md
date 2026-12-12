@@ -289,6 +289,16 @@ by one, and where two tokens are that close the choice can fall on the other.
 `engine/spec_check.py` checks that every token chosen this way is within 0.5 of
 the best one when the model reads the same text token by token.
 
+### A long prompt in pieces
+
+A prompt of at least two pieces of 64 tokens (`BITTY_PREFILL_PIECE` sets the
+size, 0 sends it whole) goes through the ring in pieces, one behind the other,
+without waiting: the first worker reads the second piece while the next one reads
+the first, and the bytes of one piece cross the relay while the workers read
+another. The workers keep the order they receive, so the text is the same as
+with the prompt in one pass. With the head on the leader, the pieces go through
+the head in order too.
+
 ### Guesses from text
 
 The leader also guesses with no model at all, from text it has already seen, and

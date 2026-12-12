@@ -128,6 +128,24 @@ pub fn report_file(dir: &Path, node: &str, report: &str) -> (&'static str, PathB
 }
 
 /// How often the count of refused requests of one caller is logged.
+/// How the hidden states go between the workers when neither the request nor `BITTY_WIRE`
+/// says: 3 bits a value, a fifth of f16. On a ring through a relay it reads a long prompt
+/// about three times faster, and the sentences hold.
+/// Tokens in each piece of a long prompt (`BITTY_PREFILL_PIECE`, 0 for the prompt in one
+/// pass): small enough that the workers read different pieces at once, large enough that each
+/// piece is read as a batch.
+fn prefill_piece() -> Option<usize> {
+    let piece = std::env::var("BITTY_PREFILL_PIECE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(64);
+    (piece > 0).then_some(piece)
+}
+
+/// The keys of the pieces of a prompt after the first: far above any pass of a request.
+const PREFILL_KEYS: u32 = 1 << 31;
+
+const DEFAULT_WIRE: &str = "q3";
 const REFUSED_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// The orders a node understands.
@@ -1473,11 +1491,14 @@ impl NetworkCoordinator {
         }
         let take_back_limit = StageOptions::from_env().rollback as usize;
         // how the hidden states of this request go between the workers: the request says,
-        // or the leader's BITTY_WIRE; every worker answers the way it was sent to
+        // or the leader's BITTY_WIRE, or q3 (a fifth of f16, with sentences that hold); every
+        // worker answers the way it was sent to
         let wire = if request.wire.is_empty() {
             std::env::var("BITTY_WIRE")
                 .map(|value| value.trim().to_string())
-                .unwrap_or_default()
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DEFAULT_WIRE.to_string())
         } else {
             request.wire.clone()
         };
@@ -1671,6 +1692,47 @@ impl NetworkCoordinator {
                 activation.rewind_to = fed as u32;
             }
 
+            // A long prompt goes in pieces, one behind the other: the first worker reads the
+            // second piece while the next one reads the first, and the bytes of one piece
+            // cross the relay while the workers read another. The first piece opens the
+            // request; the others have keys no later pass uses. Each piece is where it starts
+            // in the text and its tokens, for the head.
+            let prompt_parts: Option<Vec<(ActivationTensor, u32, Vec<u32>)>> = prefill_piece()
+                .filter(|piece| {
+                    step == 0 && fed == 0 && guesses.is_empty() && route.is_some()
+                        && pending.len() >= 2 * piece
+                })
+                .map(|piece| {
+                    pending
+                        .chunks(piece)
+                        .enumerate()
+                        .map(|(index, ids)| {
+                            let key = if index == 0 { 0 } else { PREFILL_KEYS + index as u32 };
+                            let mut part = ActivationTensor::new(
+                                run_id.clone(),
+                                key,
+                                0,
+                                0,
+                                vec![ids.len() as u32],
+                                ActivationDType::Tokens,
+                                ids.iter().flat_map(|token| token.to_le_bytes()).collect(),
+                            );
+                            part.wire = wire.clone();
+                            part.mtp_want = mtp_want;
+                            ((part), (index * piece) as u32, ids.to_vec())
+                        })
+                        .collect()
+                });
+            // the answers of the pieces before the last, for the head on this machine
+            let mut early_parts: Vec<ActivationTensor> = Vec::new();
+            if let Some(parts) = &prompt_parts {
+                println!(
+                    "bitty-coordinator: the prompt of {} tokens goes in {} pieces",
+                    pending.len(),
+                    parts.len()
+                );
+            }
+
             // the token this pass is expected to choose, already sent on as a guess
             let mut ahead = None;
             let mut rode = false;
@@ -1682,6 +1744,22 @@ impl NetworkCoordinator {
                 rode = riding;
                 let result = async {
                     let (first, last) = Self::chain_ends(&mut worker_clients)?;
+                    if let Some(parts) = &prompt_parts {
+                        for (part, _, _) in parts {
+                            Self::chain_send(first, endpoints, part).await?;
+                        }
+                        let (last_part, early) = parts.split_last().expect("two pieces at least");
+                        let wait_started = Instant::now();
+                        for (part, _, _) in early {
+                            let (output, _) =
+                                Self::chain_wait(last, &run_id, part.token_position).await?;
+                            early_parts.push(output);
+                        }
+                        let result =
+                            Self::chain_wait(last, &run_id, last_part.0.token_position).await;
+                        wait_micros = wait_started.elapsed().as_micros() as u64;
+                        return result;
+                    }
                     if !riding {
                         Self::chain_send(first, endpoints, &activation).await?;
                     }
@@ -1801,15 +1879,29 @@ impl NetworkCoordinator {
 
             if head_here && activation.shape.len() == 2 {
                 let head_started = Instant::now();
+                // the pieces of the prompt before the last go through the head first, in order
+                let mut head_failed = None;
+                if let Some(parts) = &prompt_parts {
+                    for ((_, position, ids), output) in parts.iter().zip(&early_parts) {
+                        if let Err(err) = self
+                            .finish_on_head(&run_id, *position, ids, &[], output, mtp_want)
+                            .await
+                        {
+                            head_failed = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = head_failed {
+                    failure = Some(err);
+                    break;
+                }
+                let (position, ids) = match prompt_parts.as_ref().and_then(|parts| parts.last()) {
+                    Some((_, position, ids)) => (*position, ids.as_slice()),
+                    None => (fed as u32, pending.as_slice()),
+                };
                 match self
-                    .finish_on_head(
-                        &run_id,
-                        fed as u32,
-                        &pending,
-                        &guesses,
-                        &activation,
-                        mtp_want,
-                    )
+                    .finish_on_head(&run_id, position, ids, &guesses, &activation, mtp_want)
                     .await
                 {
                     Ok(finished) => activation = finished,

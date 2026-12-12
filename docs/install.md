@@ -234,9 +234,11 @@ machines send each other half the data without changing the text;
 The hidden states can also go in 8, 4, 3 or 2 bits, in blocks of 32 values with
 one f16 scale each: for Qwen4 8.5 KB a token in q8, 4.5 KB in q4, 3.5 KB in q3
 and 2.5 KB in q2, against 16 KB in f16. It matters most on links through a relay, where reading a long prompt
-waits for the bytes. The leader chooses for each request: `--wire q8` or
-`--wire q4` on `bitty generate` and `bitty run`, or `BITTY_WIRE=q8`/`q4` on the
-leader for every request (also `q3` and `q2`). The first stage sends in that format and every stage
+waits for the bytes. q3 is the default: on the ring of four with two machines
+behind a relay it read a prompt of 500 tokens in 58 s against 179 s in f16, and
+its sentences held as well as q4. The leader chooses for each request: `--wire
+f16`, `q8`, `q4`, `q3` or `q2` on `bitty generate` and `bitty run`, or
+`BITTY_WIRE` on the leader for every request. The first stage sends in that format and every stage
 after it answers the same way, so nothing is set on the other machines. The text
 is no longer the same wherever the model is cut: on Qwen4 cut in two, q8 kept
 three answers in six word for word and changed the others to other words of the

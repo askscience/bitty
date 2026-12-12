@@ -623,7 +623,9 @@ pub fn holdings(settings: &BittySettings, model: &str) -> String {
         if start == end {
             continue;
         }
-        let meta = entry.metadata().ok();
+        // On Windows the entry of a directory listing keeps the size and the time of a file
+        // from before it was opened for writing: a download looks empty and given up.
+        let meta = std::fs::metadata(entry.path()).ok();
         let mb = meta.as_ref().map_or(0, |meta| meta.len()) / (1024 * 1024);
         // a partial file nothing has written to for minutes is a download that was given up,
         // for example when the plan changed: it is not what the node is doing now

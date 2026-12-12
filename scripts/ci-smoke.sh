@@ -19,6 +19,8 @@ export BITTY_DRAFT_MODEL="$MODEL" BITTY_DRAFT_THREADS=2 BITTY_TIMING=1
 # On one machine a pass with guesses costs more than the trip it saves, and the leader would
 # send few: the check is that guesses from text work, so they go out every time.
 export BITTY_GUESS_COUNT=4
+# the splits give the same text as the whole model only with the states in f16
+export BITTY_WIRE=f16
 WORK="$(mktemp -d)"
 DATA="$(native "$WORK")"
 PIDS=()
@@ -151,9 +153,12 @@ grep -q "^node n1 build" "$report" || die "the logs of the worker did not reach 
 echo "== leader restart"
 kill "$LEADER"
 sleep 3
+# from here on the prompt goes in pieces of four tokens, one behind the other: the same text
+export BITTY_PREFILL_PIECE=4
 leader
 sleep 10
 second="$(generate_when_ready)" || die "no text after the leader restarted"
+grep -q "goes in .* pieces" "$WORK/n0.log" || die "the leader did not send the prompt in pieces"
 [ "$(grep -c "joined scheduler" "$WORK/n1.log")" -ge 2 ] || die "the worker did not register again"
 [ "$first" = "$second" ] || die "the text changed after the restart: '$first' / '$second'"
 
