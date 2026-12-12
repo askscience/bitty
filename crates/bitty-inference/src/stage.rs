@@ -438,6 +438,34 @@ impl std::fmt::Debug for StageExecutor {
     }
 }
 
+/// The parts of a model split in files `NAME-00001-of-00003.gguf`, or the file alone.
+fn split_parts(path: &Path) -> Vec<PathBuf> {
+    let alone = || vec![path.to_path_buf()];
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return alone();
+    };
+    let mut pieces = stem.rsplitn(3, '-');
+    let (Some(count), Some("of"), Some(rest)) = (pieces.next(), pieces.next(), pieces.next())
+    else {
+        return alone();
+    };
+    let Some((base, index)) = rest.rsplit_once('-') else {
+        return alone();
+    };
+    let (Ok(total), true) = (count.parse::<u32>(), index.len() == count.len()) else {
+        return alone();
+    };
+    (1..=total)
+        .map(|part| {
+            path.with_file_name(format!(
+                "{base}-{part:0width$}-of-{count}.gguf",
+                width = count.len()
+            ))
+        })
+        .collect()
+}
+
 impl StageExecutor {
     /// Metadata only: such an executor has no model file and cannot run layers.
     pub fn new(metadata: ModelMetadata) -> Self {
@@ -588,7 +616,7 @@ impl StageExecutor {
         let process = self
             .start_engine(engine_path, model, range)
             .map_err(|err| ExecutorError::Failed(err.to_string()))?;
-        Self::read_ahead(model);
+        Self::read_ahead(model, range.start_layer, range.end_layer_exclusive);
         *self.abort.lock().unwrap_or_else(|lock| lock.into_inner()) = Some(process.abort_handle());
         engine.process = Some(process);
         engine.quantization = Some(range.quantization);
@@ -597,43 +625,92 @@ impl StageExecutor {
     }
 
     /// The engine maps its file and reads a page the first time a token needs it: the first
-    /// passes after a load wait on the disk, page by page. Reading the file once from start to
-    /// end, behind the engine, puts it in the memory of the system at the speed of the disk.
-    /// A file the free memory could not hold is left alone: it would push out what it read.
-    /// `BITTY_READ_AHEAD=0` turns this off.
-    fn read_ahead(path: &Path) {
+    /// passes after a load wait on the disk, page by page. Reading the tensors of its layers
+    /// once, in the order they lie in the file, behind the engine, puts them in the memory of
+    /// the system at the speed of the disk. A node that opens the whole model reads only its
+    /// own layers, in every part of a split file. Layers that would take more than 70% of the
+    /// memory are left alone: they could not stay in it. `BITTY_READ_AHEAD=0` turns this off.
+    fn read_ahead(path: &Path, start: u32, end: u32) {
         if std::env::var("BITTY_READ_AHEAD").is_ok_and(|value| value.trim() == "0") {
-            return;
-        }
-        let Ok(size) = std::fs::metadata(path).map(|meta| meta.len()) else {
-            return;
-        };
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        if size > system.available_memory() / 10 * 7 {
-            println!(
-                "the stage file ({} MiB) is not read ahead: the free memory would not hold it",
-                size >> 20
-            );
             return;
         }
         let path = path.to_path_buf();
         std::thread::spawn(move || {
-            use std::io::Read;
             let started = std::time::Instant::now();
-            let Ok(mut file) = std::fs::File::open(&path) else {
+            let mut spans: Vec<(PathBuf, u64, u64)> = Vec::new();
+            for part in split_parts(&path) {
+                let Ok(file) = std::fs::File::open(&part) else {
+                    continue;
+                };
+                // SAFETY: the file is only read, and the map is dropped before the next part
+                let Ok(bytes) = (unsafe { memmap2::Mmap::map(&file) }) else {
+                    continue;
+                };
+                let Ok(layout) = bitty_model::gguf::parse_gguf_prefix(&bytes, bytes.len() as u64)
+                else {
+                    continue;
+                };
+                for tensor in &layout.header.tensors {
+                    if tensor
+                        .layer_id()
+                        .is_some_and(|layer| layer >= start && layer < end)
+                    {
+                        spans.push((
+                            part.clone(),
+                            layout.data_start + tensor.offset,
+                            tensor.byte_len,
+                        ));
+                    }
+                }
+            }
+            let total: u64 = spans.iter().map(|(_, _, len)| len).sum();
+            if total == 0 {
                 return;
-            };
+            }
+            let mut system = sysinfo::System::new();
+            system.refresh_memory();
+            // Pages the engine already uses count as free memory only once they are read,
+            // so the measure is the whole memory: layers that could never stay in it would
+            // only push each other out.
+            if total > system.total_memory() / 10 * 7 {
+                println!(
+                    "layers {start}..{end} ({} MiB) are not read ahead: the memory could not hold them",
+                    total >> 20
+                );
+                return;
+            }
+            spans.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
             let mut buffer = vec![0u8; 8 << 20];
             let mut read = 0u64;
-            while let Ok(count) = file.read(&mut buffer) {
-                if count == 0 {
-                    break;
+            let mut open: Option<(PathBuf, std::fs::File)> = None;
+            for (part, offset, len) in spans {
+                use std::io::{Read, Seek, SeekFrom};
+                if open.as_ref().is_none_or(|(name, _)| *name != part) {
+                    match std::fs::File::open(&part) {
+                        Ok(file) => open = Some((part.clone(), file)),
+                        Err(_) => continue,
+                    }
                 }
-                read += count as u64;
+                let Some((_, file)) = open.as_mut() else {
+                    continue;
+                };
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    continue;
+                }
+                let mut left = len;
+                while left > 0 {
+                    let want = left.min(buffer.len() as u64) as usize;
+                    match file.read(&mut buffer[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            left -= count as u64;
+                            read += count as u64;
+                        }
+                    }
+                }
             }
             println!(
-                "read the stage file ahead: {} MiB in {:.1}s",
+                "read layers {start}..{end} ahead: {} MiB in {:.1}s",
                 read >> 20,
                 started.elapsed().as_secs_f64()
             );
@@ -1277,6 +1354,22 @@ mod tests {
         assert!(super::q8_to_f32_bytes(&super::f32_to_q8_bytes(&[0.0; 32]))
             .iter()
             .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn the_parts_of_a_split_model_are_found_from_any_of_them() {
+        let parts = super::split_parts(std::path::Path::new("/m/Qwen4-UD-Q4_K_M-00002-of-00002.gguf"));
+        assert_eq!(
+            parts,
+            vec![
+                std::path::PathBuf::from("/m/Qwen4-UD-Q4_K_M-00001-of-00002.gguf"),
+                std::path::PathBuf::from("/m/Qwen4-UD-Q4_K_M-00002-of-00002.gguf"),
+            ]
+        );
+        assert_eq!(
+            super::split_parts(std::path::Path::new("/m/stage-0-21.gguf")),
+            vec![std::path::PathBuf::from("/m/stage-0-21.gguf")]
+        );
     }
 
     #[test]

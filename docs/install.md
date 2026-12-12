@@ -372,12 +372,13 @@ before the first request: after an update that request waited 10 s, the next
 ones 5. The log says `the ring went through a first token in N s`; that token
 is not kept with the answers the leader guesses from.
 
-The engine maps its stage file and reads a page the first time a token needs it,
-so the first passes after a load wait on the disk page by page. After starting
-the engine each node reads its stage file once from start to end, at the speed
-of the disk, so that the pages are in memory before they are asked for: the log
-says `read the stage file ahead: N MiB in S s`. A file the free memory could not
-hold is left alone. `BITTY_READ_AHEAD=0` turns it off.
+The engine maps its file and reads a page the first time a token needs it, so
+the first passes after a load wait on the disk page by page. After starting the
+engine each node reads the tensors of its own layers once, in the order they lie
+in the file (in every part of a split model), at the speed of the disk, so that
+the pages are in memory before they are asked for: the log says `read layers
+A..B ahead: N MiB in S s`. Layers that would take more than 70% of the memory
+are left alone. `BITTY_READ_AHEAD=0` turns it off.
 
 `BITTY_DRAFT_MODEL` gives the leader a small model with the same vocabulary as
 the big one (Qwen3.5-0.8B has the very tokens of Qwen4). Where the MTP head

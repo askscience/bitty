@@ -339,6 +339,7 @@ dependencies = [
  "bitty-model",
  "bitty-protocol",
  "half",
+ "memmap2",
  "metrics",
  "proptest",
  "rand 0.8.6",
