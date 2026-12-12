@@ -191,6 +191,7 @@ mod tests {
             start_layer: 0,
             end_layer_exclusive: 2,
             quantization: Quantization::Q4,
+            head_elsewhere: false,
         };
         let activation =
             ActivationTensor::new("req", 0, 0, 0, vec![2], ActivationDType::Fp16, vec![1, 2]);
@@ -209,6 +210,7 @@ mod tests {
             start_layer: 0,
             end_layer_exclusive: 1,
             quantization: Quantization::Q4,
+            head_elsewhere: false,
         };
         let activation =
             ActivationTensor::new("r", 0, 0, 1, vec![1], ActivationDType::Fp16, vec![0u8]);

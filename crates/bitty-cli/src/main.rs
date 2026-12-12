@@ -539,6 +539,7 @@ async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
         let network_model = model_store::network_name(&node_settings, &config.model);
         let mut coordinator = NetworkCoordinator::new(leader_layers(&model_file, config.layers))
             .with_model_path(&model_file)
+            .with_local_node(NodeId::new(config.node_id.clone()))
             .with_first_stage_layers(
                 bitty_model::ModelMetadata::from_gguf_path(&model_file)
                     .map_or(1, |metadata| metadata.first_stage_layers()),

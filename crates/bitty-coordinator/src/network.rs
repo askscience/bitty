@@ -62,6 +62,13 @@ pub struct NetworkCoordinator {
     /// The small model that guesses tokens for the workers to check, opened on first use.
     draft_path: Option<PathBuf>,
     draft: Arc<Mutex<DraftSlot>>,
+    /// The head of the model when the leader finishes the tokens, opened on first use.
+    head: Arc<std::sync::Mutex<Option<bitty_inference::HeadModel>>>,
+    /// The bytes of the head in the leader's model file, `None` when the file has no head:
+    /// looked at once.
+    head_file: Arc<std::sync::OnceLock<Option<u64>>>,
+    /// The worker that runs beside this coordinator, on the same machine.
+    local_node: Option<NodeId>,
     /// The lower quantizations of the model the nodes can fetch, with their size against the
     /// model file; the planner gives them to the slower nodes.
     low_quantizations: Vec<(Quantization, f64)>,
@@ -273,6 +280,26 @@ fn most_likely(row: &[(u32, f32)]) -> Option<u32> {
         .map(|(token, _)| token)
 }
 
+/// Where the head of the model runs (`BITTY_HEAD`): `auto` on the faster of the leader and the
+/// machine with the last layers, `leader` on the leader whenever it can, `last` with the last
+/// layers.
+fn head_mode() -> String {
+    std::env::var("BITTY_HEAD")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// How fast a machine reads and computes the head, with no regard to the network: the head goes
+/// to one of the two ends of the chain, both of which the token passes anyway.
+fn head_speed(profile: &bitty_protocol::HardwareProfile) -> f64 {
+    let compute = if profile.gpu_tflops > 0.0 {
+        profile.gpu_tflops
+    } else {
+        profile.cpu_tflops * 0.20
+    };
+    compute * profile.memory_bandwidth_gbps.max(1.0).sqrt()
+}
+
 /// When the guesses are found not worth their cost, a pass in this many still carries two,
 /// to see whether that has changed.
 const PROBE_EVERY_PASSES: u32 = 16;
@@ -371,6 +398,9 @@ impl NetworkCoordinator {
             chain_broken: Arc::new(Mutex::new(None)),
             draft_path: None,
             draft: Arc::default(),
+            head: Arc::default(),
+            head_file: Arc::default(),
+            local_node: None,
             low_quantizations: Vec::new(),
             first_stage_layers: 1,
             guess_dir: None,
@@ -488,6 +518,13 @@ impl NetworkCoordinator {
     /// The lower quantizations of the model the nodes can fetch (`Q3`, `Q2`) with the size of
     /// their weights against the model file. Without them every node loads the model file.
     /// The fewest layers the first range can have (see `SchedulerConfig`).
+    /// The worker of this machine: the head of the model runs beside it when the leader
+    /// finishes the tokens.
+    pub fn with_local_node(mut self, node: NodeId) -> Self {
+        self.local_node = Some(node);
+        self
+    }
+
     pub fn with_first_stage_layers(mut self, layers: u32) -> Self {
         self.first_stage_layers = layers.max(1);
         self
@@ -780,6 +817,195 @@ impl NetworkCoordinator {
     }
 
     async fn current_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {
+        let mut assignments = self.planned_assignments().await?;
+        let profiles = self.registry.lock().await.profiles();
+        self.place_head(&mut assignments, &profiles);
+        Ok(assignments)
+    }
+
+    /// Opens the head of the model on the leader, once.
+    async fn open_head(&self, model_path: &Path) -> Result<(), Status> {
+        let (slot, model) = (self.head.clone(), model_path.to_path_buf());
+        let layers = self.layers.len() as u32;
+        tokio::task::spawn_blocking(move || {
+            let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+            if slot.is_some() {
+                return Ok(());
+            }
+            let engine = bitty_inference::find_stage_engine()
+                .ok_or_else(|| "bitty-stage was not found".to_string())?;
+            let options = StageOptions::from_env();
+            let threads = std::env::var("BITTY_HEAD_THREADS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(options.threads);
+            let head = bitty_inference::HeadModel::open(
+                &engine,
+                &model,
+                layers,
+                threads,
+                options.rollback,
+                options.round_f16,
+                options.mtp,
+            )
+            .map_err(|err| err.to_string())?;
+            println!("the head of the model runs on the leader");
+            *slot = Some(head);
+            Ok(())
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|result| result)
+        .map_err(|err: String| {
+            Status::failed_precondition(format!("the head of the model did not open: {err}"))
+        })
+    }
+
+    /// The answer of a pass when the last layers sent their hidden state: the head on the
+    /// leader gives the logits, and the guesses of its MTP head.
+    async fn finish_on_head(
+        &self,
+        run_id: &str,
+        position: u32,
+        pending: &[u32],
+        guesses: &[u32],
+        activation: &ActivationTensor,
+        want: u32,
+    ) -> Result<ActivationTensor, Status> {
+        let hidden = bitty_inference::stage::hidden_to_f32(activation.dtype, &activation.payload)
+            .ok_or_else(|| {
+            Status::internal("the last layers sent hidden states of a broken shape")
+        })?;
+        let ids: Vec<u32> = pending.iter().chain(guesses).copied().collect();
+        let every_row = !guesses.is_empty();
+        let (slot, request) = (self.head.clone(), run_id.to_string());
+        let finished = tokio::task::spawn_blocking(move || {
+            let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+            let head = slot
+                .as_mut()
+                .ok_or_else(|| "the head of the model is not open".to_string())?;
+            let result = head.finish(&request, position, &ids, &hidden, every_row, want);
+            if let Err(
+                bitty_inference::StageProcessError::Died(_)
+                | bitty_inference::StageProcessError::Io(_),
+            ) = &result
+            {
+                // a head that died opens again with the next request
+                *slot = None;
+            }
+            result.map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|result| result)
+        .map_err(|err| Status::internal(format!("the head of the model failed: {err}")))?;
+        let (output, head_guesses) = finished;
+        let (dtype, shape, payload) = match output {
+            bitty_inference::stage_process::StageOutput::TopLogits(pairs) => (
+                ActivationDType::TopLogits,
+                vec![(pairs.len() / 8) as u32],
+                pairs,
+            ),
+            bitty_inference::stage_process::StageOutput::TopLogitRows(rows) => (
+                ActivationDType::TopLogitRows,
+                vec![(pending.len() + guesses.len()) as u32],
+                rows,
+            ),
+            bitty_inference::stage_process::StageOutput::Logits(values) => (
+                ActivationDType::F32,
+                vec![values.len() as u32],
+                values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            ),
+            bitty_inference::stage_process::StageOutput::Hidden(_) => {
+                return Err(Status::internal("the head of the model gave hidden states"))
+            }
+        };
+        let mut output = ActivationTensor::new(
+            activation.request_id.clone(),
+            activation.token_position,
+            activation.target_layer,
+            activation.target_layer,
+            shape,
+            dtype,
+            payload,
+        );
+        output.mtp_tokens = head_guesses.iter().map(|(token, _)| *token).collect();
+        output.mtp_probs = head_guesses.iter().map(|(_, p)| *p).collect();
+        Ok(output)
+    }
+
+    /// The bytes of the head in the leader's model file, `None` when it has none.
+    fn head_file_bytes(&self) -> Option<u64> {
+        *self.head_file.get_or_init(|| {
+            let model = self.model_path.as_ref()?;
+            bitty_inference::head::head_bytes_in(model, self.layers.len() as u32)
+        })
+    }
+
+    /// Gives the head of the model (the final mixer, the LM head, the MTP block) to the leader
+    /// when it is the faster of the two ends of the chain and has the room: the machine with
+    /// the last layers then hands their hidden state back instead of the logits. Any other
+    /// machine would put one more crossing of the network in every pass.
+    fn place_head(
+        &self,
+        assignments: &mut [bitty_protocol::LayerAssignment],
+        profiles: &[bitty_protocol::HardwareProfile],
+    ) {
+        for assignment in assignments.iter_mut() {
+            assignment.range.head_elsewhere = false;
+        }
+        let mode = head_mode();
+        if mode == "last" || assignments.len() < 2 {
+            return;
+        }
+        let Some(leader) = profiles.iter().find(|profile| match &self.local_node {
+            Some(local) => &profile.node_id == local,
+            None => is_loopback_endpoint(&profile.worker_endpoint),
+        }) else {
+            return;
+        };
+        let Some(last) = assignments.last() else {
+            return;
+        };
+        if last.node_id == leader.node_id {
+            return;
+        }
+        let Some(head_bytes) = self.head_file_bytes() else {
+            return;
+        };
+        if mode != "leader" {
+            let Some(final_node) = profiles
+                .iter()
+                .find(|profile| profile.node_id == last.node_id)
+            else {
+                return;
+            };
+            // a node on this machine: the head is here already
+            if is_loopback_endpoint(&final_node.worker_endpoint) {
+                return;
+            }
+            if head_speed(leader) < head_speed(final_node) {
+                return;
+            }
+            let held: u64 = assignments
+                .iter()
+                .filter(|assignment| assignment.node_id == leader.node_id)
+                .map(|assignment| assignment.assigned_weight_bytes)
+                .sum();
+            let room = leader.free_memory_bytes(bitty_protocol::MEMORY_RESERVE_FRACTION);
+            if held + bitty_protocol::stage_overhead_bytes() + head_bytes > room {
+                return;
+            }
+        }
+        if let Some(last) = assignments.last_mut() {
+            last.range.head_elsewhere = true;
+        }
+    }
+
+    async fn planned_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {
         let profiles = self.registry.lock().await.profiles();
         if profiles.is_empty() {
             return Ok(Vec::new());
@@ -1183,6 +1409,14 @@ impl NetworkCoordinator {
         let mut text = TextStream::default();
 
         let mut worker_clients = self.prepare_workers(&assignments, model_path).await?;
+        // the leader finishes every token: the last layers send their hidden state
+        let head_here = assignments
+            .last()
+            .is_some_and(|assignment| assignment.range.head_elsewhere);
+        if head_here {
+            self.open_head(model_path).await?;
+        }
+        let mut head_micros = 0u64;
 
         let mut route = self.chain_route(&assignments).await;
         // the name the workers know the request by; it changes when the request starts again
@@ -1509,6 +1743,30 @@ impl NetworkCoordinator {
                 }
             }
 
+            if head_here && activation.shape.len() == 2 {
+                let head_started = Instant::now();
+                match self
+                    .finish_on_head(
+                        &run_id,
+                        fed as u32,
+                        &pending,
+                        &guesses,
+                        &activation,
+                        mtp_want,
+                    )
+                    .await
+                {
+                    Ok(finished) => activation = finished,
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+                if step > 0 {
+                    head_micros += head_started.elapsed().as_micros() as u64;
+                }
+            }
+
             // The final stage answers with the logits of the last token: the best ones, or
             // the whole vocabulary from a worker that was told not to cut them. With guesses
             // in the pass it answers for every token from the last certain one on.
@@ -1712,6 +1970,20 @@ impl NetworkCoordinator {
             .await;
         }
 
+        if head_here {
+            let (head, request) = (self.head.clone(), run_id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(head) = head
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .as_mut()
+                {
+                    head.end(&request);
+                }
+            })
+            .await;
+        }
+
         if guess_mode == GuessCacheMode::All && text_tokens.len() > prompt_len {
             self.remember_answer(&text_tokens[..prompt_len], &text_tokens[prompt_len..])
                 .await;
@@ -1736,6 +2008,16 @@ impl NetworkCoordinator {
                 })
                 .collect();
             let in_hops = hop_micros.iter().sum::<u64>() as f64 / steps / 1000.0;
+            let hops = if head_here {
+                let mut hops = hops;
+                hops.push(format!(
+                    "head on the leader {:.1}",
+                    head_micros as f64 / steps / 1000.0
+                ));
+                hops
+            } else {
+                hops
+            };
             println!(
                 "timing ({}): {} tokens in {:.1}s, {} passes, {} of {} draft tokens kept ({} of {} taken from text, {} of {} from the MTP head); ms per token after the first pass: {:.1}, of which workers {:.1} [{}]",
                 if route.is_some() {

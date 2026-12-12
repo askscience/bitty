@@ -76,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 start_layer: 0,
                 end_layer_exclusive: 1,
                 quantization: Quantization::Q4,
+                head_elsewhere: false,
             },
             assigned_weight_bytes: 128,
             expected_latency_ms: 1.0,

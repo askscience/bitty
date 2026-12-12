@@ -64,6 +64,7 @@ impl DraftModel {
             rollback: 0,
             round_f16: false,
             mtp: false,
+            no_head: false,
         })?;
         Ok(Self {
             process,

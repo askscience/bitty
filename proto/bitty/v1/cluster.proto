@@ -49,6 +49,7 @@ message AssignedLayerRange {
   uint32 start_layer = 1;
   uint32 end_layer_exclusive = 2;
   string quantization = 3;
+  bool head_elsewhere = 4;
 }
 
 message LayerAssignment {

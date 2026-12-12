@@ -125,6 +125,8 @@ pub struct StageProcessConfig {
     /// Lets the final stage guess the next tokens with the model's MTP head (`--mtp`), when its
     /// file has one.
     pub mtp: bool,
+    /// The last layers without the head (`--no-head`): the hidden state goes on to a head stage.
+    pub no_head: bool,
 }
 
 /// Output of one decode call.
@@ -260,6 +262,9 @@ impl StageProcess {
         }
         if config.mtp {
             command.arg("--mtp");
+        }
+        if config.no_head {
+            command.arg("--no-head");
         }
         Self::start(command, &config.engine)
     }

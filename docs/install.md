@@ -218,6 +218,12 @@ on the leader changes the number (0 turns them off), `BITTY_MTP=0` on a node
 keeps its engine from loading the head. A final stage file cut before the head
 had the token embeddings it needs is cut again once.
 
+The head of the model (the LM head and the MTP block) goes to the faster end of
+the chain: when the leader is faster than the machine with the last layers,
+those layers send their hidden state back and the leader finishes the token.
+`BITTY_HEAD=leader` or `BITTY_HEAD=last` on the leader fixes where it goes. See
+"The head on the leader" in [engine/README.md](../engine/README.md).
+
 Slower nodes get their layers in a lower quantization of the model (Q3 or
 Q2), which they fetch by themselves: smaller weights are read faster and more
 of them fit. `BITTY_LOW_QUANT=off` on the leader keeps every node on the model

@@ -156,6 +156,28 @@ sleep 10
 second="$(generate_when_ready)" || die "no text after the leader restarted"
 [ "$(grep -c "joined scheduler" "$WORK/n1.log")" -ge 2 ] || die "the worker did not register again"
 [ "$first" = "$second" ] || die "the text changed after the restart: '$first' / '$second'"
+
+echo "== the head on the leader"
+# the last layers hand their hidden state back and the leader finishes the token: the same
+# logits, so the same text
+kill "$LEADER"
+sleep 3
+# the plan the leader keeps, with the last layers on the other node, whichever it had
+plan="$DATA/n0/plan"
+[ -f "$plan" ] || die "the leader kept no plan"
+awk '{ print $1, $2, $3, $4 }' "$plan" > "$WORK/plan.before"
+awk -v n="$(wc -l < "$plan")" 'NR == 1 { start = $2 } { split($0, f, " "); q[NR] = f[4]; e[NR] = $3 - $2 }
+    END { print "n0", 0, e[1], q[1]; print "n1", e[1], e[1] + e[2], q[2] }' "$plan" > "$plan.new"
+mv "$plan.new" "$plan"
+BITTY_HEAD=leader leader
+sleep 10
+headed="$(generate_when_ready)" || die "no text with the head on the leader"
+grep -q "the head of the model runs on the leader" "$WORK/n0.log" || die "the leader did not open the head"
+[ "$first" = "$headed" ] || die "the head on the leader changed the text: '$first' / '$headed'"
+for wire in q8 q3; do
+    small="$(generate --wire "$wire")" || die "no text with the head on the leader and --wire $wire"
+    [ -n "$small" ] || die "empty text with the head on the leader and --wire $wire"
+done
 for pid in "${PIDS[@]}"; do kill "$pid" 2> /dev/null || true; done
 PIDS=()
 sleep 3

@@ -2,6 +2,7 @@ pub mod draft;
 pub mod executor;
 pub mod gpu;
 pub mod guess_cache;
+pub mod head;
 pub mod lifecycle;
 pub mod sampling;
 pub mod stage;
@@ -22,6 +23,7 @@ pub use guess_cache::{
     guess_cache_mode, history_file_name, lookup_in_text, GuessCacheMode, GuessHistory, GuessTuning,
     RequestGuesses, TextLookup,
 };
+pub use head::HeadModel;
 pub use lifecycle::{
     BatchPolicy, DecodePipeline, InferencePhase, PrefixCacheKey, RequestLifecycle,
     SpeculativeDecision,

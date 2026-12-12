@@ -12,6 +12,7 @@ fn range(start: u32, end: u32) -> AssignedLayerRange {
         start_layer: start,
         end_layer_exclusive: end,
         quantization: Quantization::Q4,
+        head_elsewhere: false,
     }
 }
 
@@ -316,6 +317,7 @@ fn a_stopped_guess_leaves_no_trace() {
             rollback: 4,
             round_f16: false,
             mtp: false,
+            no_head: false,
         })
         .unwrap()
     };
@@ -447,6 +449,7 @@ fn a_final_stage_with_a_head_sends_its_guesses() {
             rollback: 4,
             round_f16: false,
             mtp: true,
+            no_head: false,
         })
         .unwrap();
         let width = (metadata.activation_bytes / 2) as usize;

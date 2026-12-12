@@ -408,6 +408,7 @@ impl Halda {
                     start_layer: cursor,
                     end_layer_exclusive: end,
                     quantization,
+                    head_elsewhere: false,
                 },
                 assigned_weight_bytes,
                 expected_latency_ms: estimate_latency_ms(node, cursor, end, layers),

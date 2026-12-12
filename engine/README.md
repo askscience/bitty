@@ -328,6 +328,25 @@ the text offers no longer guess. With the whole Qwen4 on one machine and 3
 guesses, 64 tokens took 21 passes instead of 64, with 45 of 60 guesses kept.
 `BITTY_MTP_GUESSES` on the leader sets the count (3, 0 off).
 
+## The head on the leader
+
+The planner puts the fastest machine first and the slowest last, so the head of
+the model (the final mixer, the LM head of 515 MB in Q4 and the MTP block) would
+land on the slowest machine, where it costs most: on the four-machine ring an
+8 GB laptop at the end spent 170 to 210 ms a pass on it with MTP, against 70
+without. `bitty-stage --no-head` on the last layers hands their hidden state on
+like a middle stage, and `--start N --end N` (N the layer count) runs the head
+alone, fed with that state. Split this way the logits are the same to the bit.
+
+The leader moves the head to itself when it is the faster of the two ends of
+the chain (compute and memory bandwidth, the network left out) and has room for
+it next to its own layers; the plan then marks the last range `head_elsewhere`.
+The chain ends on the leader either way, so no machine is crossed twice; any
+other machine would add a crossing of the network to every pass. With many
+machines the same rule holds: the head goes to whichever end is faster.
+`BITTY_HEAD=leader` moves it whenever the leader has a head in its model file,
+`BITTY_HEAD=last` keeps it with the last layers.
+
 How many guesses go in a pass is chosen by speed. With `k` guesses that are each
 right with chance `p` a pass gives `(1 - p^(k+1)) / (1 - p)` tokens on average,
 and it costs what a pass with `k` guesses costs on this ring. The leader keeps

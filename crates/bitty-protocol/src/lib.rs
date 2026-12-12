@@ -339,6 +339,10 @@ pub struct AssignedLayerRange {
     pub start_layer: u32,
     pub end_layer_exclusive: u32,
     pub quantization: Quantization,
+    /// On the last layers: the head (final mixer, LM head, MTP block) runs on the leader, so
+    /// this stage hands its hidden state on as a middle stage does.
+    #[serde(default)]
+    pub head_elsewhere: bool,
 }
 
 impl AssignedLayerRange {
@@ -686,6 +690,7 @@ impl From<&AssignedLayerRange> for pb::AssignedLayerRange {
             start_layer: range.start_layer,
             end_layer_exclusive: range.end_layer_exclusive,
             quantization: range.quantization.as_str().into(),
+            head_elsewhere: range.head_elsewhere,
         }
     }
 }
@@ -698,6 +703,7 @@ impl TryFrom<pb::AssignedLayerRange> for AssignedLayerRange {
             start_layer: range.start_layer,
             end_layer_exclusive: range.end_layer_exclusive,
             quantization: Quantization::try_from(range.quantization.as_str())?,
+            head_elsewhere: range.head_elsewhere,
         })
     }
 }
@@ -1028,6 +1034,7 @@ mod tests {
                 start_layer: 1,
                 end_layer_exclusive: 3,
                 quantization: Quantization::Q3,
+                head_elsewhere: false,
             },
             assigned_weight_bytes: 42,
             expected_latency_ms: 1.5,
@@ -1051,6 +1058,7 @@ mod tests {
                 start_layer: 0,
                 end_layer_exclusive: 2,
                 quantization: Quantization::Q4,
+                head_elsewhere: false,
             },
             byte_len: 128,
             sha256_hex: "abc123".into(),

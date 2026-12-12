@@ -187,6 +187,8 @@ struct Engine {
     process: Option<StageProcess>,
     /// The quantization of the layers the process holds.
     quantization: Option<Quantization>,
+    /// The process runs the last layers without the head.
+    head_elsewhere: bool,
     sessions: HashMap<String, Session>,
     next_session_id: u64,
 }
@@ -206,7 +208,10 @@ fn pack_range(range: &AssignedLayerRange) -> u64 {
         Quantization::Q3 => 2,
         Quantization::Q2 => 3,
     };
-    (quantization << 60) | ((range.start_layer as u64) << 30) | range.end_layer_exclusive as u64
+    (quantization << 60)
+        | ((range.head_elsewhere as u64) << 59)
+        | ((range.start_layer as u64) << 30)
+        | range.end_layer_exclusive as u64
 }
 
 #[derive(Clone)]
@@ -371,6 +376,28 @@ fn bits_to_f32_bytes(bytes: &[u8], bits: usize) -> Vec<u8> {
     out
 }
 
+/// Hidden states in any format a stage sends, as the f32 bytes the engine reads, or `None` for
+/// a payload that is not whole blocks of its format. f32 comes back as it is.
+pub fn hidden_to_f32(dtype: ActivationDType, payload: &[u8]) -> Option<Vec<u8>> {
+    match dtype {
+        ActivationDType::F32 => Some(payload.to_vec()),
+        ActivationDType::Fp16 if payload.len() % 2 == 0 => Some(f16_to_f32_bytes(payload)),
+        ActivationDType::Q8 if payload.len() % Q8_BLOCK_BYTES == 0 => {
+            Some(q8_to_f32_bytes(payload))
+        }
+        ActivationDType::Q4 if payload.len() % Q4_BLOCK_BYTES == 0 => {
+            Some(q4_to_f32_bytes(payload))
+        }
+        ActivationDType::Q3 if payload.len() % bits_block_bytes(3) == 0 => {
+            Some(bits_to_f32_bytes(payload, 3))
+        }
+        ActivationDType::Q2 if payload.len() % bits_block_bytes(2) == 0 => {
+            Some(bits_to_f32_bytes(payload, 2))
+        }
+        _ => None,
+    }
+}
+
 fn f16_to_f32_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes
         .chunks_exact(2)
@@ -516,7 +543,8 @@ impl StageExecutor {
             let info = process.info();
             info.start_layer == range.start_layer
                 && info.end_layer_exclusive == range.end_layer_exclusive
-        }) && engine.quantization == Some(range.quantization);
+        }) && engine.quantization == Some(range.quantization)
+            && engine.head_elsewhere == range.head_elsewhere;
         if matches {
             return Ok(());
         }
@@ -551,6 +579,7 @@ impl StageExecutor {
         *self.abort.lock().unwrap_or_else(|lock| lock.into_inner()) = Some(process.abort_handle());
         engine.process = Some(process);
         engine.quantization = Some(range.quantization);
+        engine.head_elsewhere = range.head_elsewhere;
         Ok(())
     }
 
@@ -578,7 +607,8 @@ impl StageExecutor {
                 top_logits: crate::sampling::top_logits_limit() as u32,
                 rollback: self.options.rollback,
                 round_f16: self.options.round_f16,
-                mtp: self.options.mtp && end == layer_count,
+                mtp: self.options.mtp && end == layer_count && !range.head_elsewhere,
+                no_head: end == layer_count && range.head_elsewhere,
             })
         };
         if !self.options.gpu_auto {
@@ -813,27 +843,10 @@ impl LayerExecutor for StageExecutor {
                 }
                 activation.payload.len() / 4
             } else {
-                // the engine reads f32: hidden states that came as f16 or 8 bits are widened here
-                if activation.dtype == ActivationDType::Fp16 {
-                    activation.payload = f16_to_f32_bytes(&activation.payload);
-                    activation.dtype = ActivationDType::F32;
-                } else if activation.dtype == ActivationDType::Q8
-                    && activation.payload.len() % Q8_BLOCK_BYTES == 0
-                {
-                    activation.payload = q8_to_f32_bytes(&activation.payload);
-                    activation.dtype = ActivationDType::F32;
-                } else if activation.dtype == ActivationDType::Q4
-                    && activation.payload.len() % Q4_BLOCK_BYTES == 0
-                {
-                    activation.payload = q4_to_f32_bytes(&activation.payload);
-                    activation.dtype = ActivationDType::F32;
-                } else if let Some(bits) = match activation.dtype {
-                    ActivationDType::Q3 => Some(3),
-                    ActivationDType::Q2 => Some(2),
-                    _ => None,
-                } {
-                    if activation.payload.len() % bits_block_bytes(bits) == 0 {
-                        activation.payload = bits_to_f32_bytes(&activation.payload, bits);
+                // the engine reads f32: hidden states that came in fewer bits are widened here
+                if activation.dtype != ActivationDType::F32 {
+                    if let Some(widened) = hidden_to_f32(activation.dtype, &activation.payload) {
+                        activation.payload = widened;
                         activation.dtype = ActivationDType::F32;
                     }
                 }
@@ -911,7 +924,7 @@ impl LayerExecutor for StageExecutor {
             } else {
                 std::mem::take(&mut activation.tokens)
             };
-            let last = range.end_layer_exclusive == layer_count;
+            let last = range.end_layer_exclusive == layer_count && !range.head_elsewhere;
 
             let process = engine.process.as_mut().expect("process started");
             if last && ids.len() == tokens {
