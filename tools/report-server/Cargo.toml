@@ -1,0 +1,10 @@
+[package]
+name = "bitty-report-server"
+version = "0.1.0"
+edition = "2021"
+description = "Takes the log reports of bitty nodes that cannot reach their leader"
+
+[dependencies]
+iroh-base = { version = "0.98.0", default-features = false, features = ["key"] }
+
+[workspace]

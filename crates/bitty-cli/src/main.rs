@@ -1730,6 +1730,76 @@ fn leader_ways(invite: &EndpointAddr, cluster: &[iroh::RelayUrl]) -> Vec<Endpoin
     ways
 }
 
+/// How long a node goes without its leader before it reports its log elsewhere, and how often.
+const LOST_REPORT_AFTER: Duration = Duration::from_secs(180);
+const LOST_REPORT_EVERY: Duration = Duration::from_secs(600);
+
+/// Where a node that cannot reach its leader sends its log: `BITTY_REPORT_URL`, else
+/// `bitty-report` on the server of each cluster relay it knows.
+fn lost_report_urls() -> Vec<String> {
+    if let Ok(url) = std::env::var("BITTY_REPORT_URL") {
+        let url = url.trim().to_string();
+        return if url.is_empty() || url == "0" { Vec::new() } else { vec![url] };
+    }
+    known_cluster_relays()
+        .iter()
+        .filter_map(|relay| relay.join("bitty-report").ok())
+        .map(|url| url.to_string())
+        .collect()
+}
+
+/// Sends the log of a node that cannot reach its leader, signed with the node's key so that
+/// the server keeps only the reports of the cluster's nodes (see tools/report-server).
+fn send_lost_report(data_dir: &PathBuf, report: &str) {
+    let urls = lost_report_urls();
+    if urls.is_empty() {
+        return;
+    }
+    let Ok(key) = load_or_create_iroh_secret(data_dir) else {
+        return;
+    };
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| now.as_secs())
+        .unwrap_or(0);
+    let mut message = format!("bitty-report\n{time}\n").into_bytes();
+    message.extend_from_slice(report.as_bytes());
+    let signature: String = key
+        .sign(&message)
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let body = data_dir.join("lost-report.txt");
+    if std::fs::write(&body, report).is_err() {
+        return;
+    }
+    for url in urls {
+        let sent = std::process::Command::new("curl")
+            .args(["--fail", "--silent", "--show-error", "--max-time", "30"])
+            .args(["-H", &format!("x-bitty-node: {}", key.public())])
+            .args(["-H", &format!("x-bitty-time: {time}")])
+            .args(["-H", &format!("x-bitty-signature: {signature}")])
+            .args(["-H", "content-type: text/plain"])
+            .arg("--data-binary")
+            .arg(format!("@{}", body.display()))
+            .arg(&url)
+            .output();
+        match sent {
+            Ok(output) if output.status.success() => {
+                eprintln!("bitty: the leader is out of reach; this node's log went to {url}");
+                break;
+            }
+            Ok(output) => eprintln!(
+                "bitty: the log could not go to {url}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(err) => eprintln!("bitty: the log could not go to {url}: {err}"),
+        }
+    }
+    let _ = std::fs::remove_file(&body);
+}
+
 /// Set while the leader does not answer: the node keeps the public relays meanwhile.
 static LEADER_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1920,6 +1990,8 @@ async fn stay_registered(
     let label = scheduler.label();
     let mut retry = Duration::from_secs(1);
     let mut link = LinkTime::default();
+    let mut lost_since: Option<std::time::Instant> = None;
+    let mut last_report: Option<std::time::Instant> = None;
     let measure = std::env::var_os("BITTY_NETWORK_RTT_MS").is_none();
     loop {
         let mut measured = profile.clone();
@@ -1938,6 +2010,7 @@ async fn stay_registered(
             .await;
         match registration {
             Ok(registration) => {
+                lost_since = None;
                 println!(
                     "bitty node joined scheduler {label}; topology_epoch={} assignments={}",
                     registration.topology_epoch,
@@ -1954,6 +2027,21 @@ async fn stay_registered(
                     "cannot register with scheduler {label}: {err}; trying again in {}s",
                     retry.as_secs()
                 );
+                // a node that cannot reach its leader cannot send it its log either: it
+                // sends it to the server of the cluster relay instead
+                let since = *lost_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= LOST_REPORT_AFTER
+                    && last_report.is_none_or(|at| at.elapsed() >= LOST_REPORT_EVERY)
+                {
+                    last_report = Some(std::time::Instant::now());
+                    let report = format!(
+                        "cannot reach the leader {label} for {}s: {err}\n{}",
+                        since.elapsed().as_secs(),
+                        node_report(config)
+                    );
+                    let data_dir = bitty_data_dir(config.data_dir.as_deref());
+                    tokio::task::spawn_blocking(move || send_lost_report(&data_dir, &report));
+                }
                 sleep(retry).await;
                 retry = (retry * 2).min(Duration::from_secs(30));
                 continue;

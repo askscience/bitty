@@ -12,3 +12,5 @@
 .venv/
 .bitty-venv/
 __pycache__/
+/tools/report-server/target/
+/tools/report-server/Cargo.lock

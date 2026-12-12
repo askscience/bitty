@@ -363,6 +363,15 @@ across two routers, so the cluster relay should run it: `enable_quic_addr_discov
 server in front serves the relay itself), and UDP 7842 open in the firewall.
 `BITTY_RELAY_QUIC_PORT` names another port on the nodes, `0` a relay without it.
 
+A node that cannot reach its leader for three minutes cannot send it its log
+either (`bitty ask … logs` goes through the leader), so it sends the log to
+`bitty-report` on the server of each cluster relay it knows, at most once every
+ten minutes, signed with its key (`the leader is out of reach; this node's log
+went to URL`). `BITTY_REPORT_URL` names another address, `0` none. The server
+side is `tools/report-server`: it keeps only reports signed by an endpoint id
+written in the allowlist file it is given (the relay's own config), the last 20
+for each node.
+
 On the test ring,
 two endpoints that could only meet through a relay passed 2 MB at 118 KB a
 second through the public relay of Frankfurt (round trip 178 ms) and at 1.6 MB
