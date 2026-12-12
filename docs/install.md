@@ -340,7 +340,11 @@ to every node with the registration and the heartbeats, and each node sits
 behind them in place of the public relays: iroh would not choose them by
 itself, since it times the public relays over UDP and a relay behind a web
 server only over HTTPS, and moves only to a relay a third nearer. The log says
-`bitty: this node sits behind the cluster relay URL`. Every 30 s the node
+`bitty: this node sits behind the cluster relay URL`. A link opened behind the
+public relay stays there even after the node moves, so the node keeps the
+relays it was given in `~/.bitty/cluster-relays` and, when one answers, starts
+behind it from the first link (`this node starts behind the cluster relay`).
+Every 30 s the node
 checks that a cluster relay takes a connection; after three misses in a row
 the public relays come back (`no cluster relay answers`). On the test ring,
 two endpoints that could only meet through a relay passed 2 MB at 118 KB a
