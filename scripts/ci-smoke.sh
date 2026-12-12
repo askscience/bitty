@@ -59,7 +59,7 @@ leader() {
 # text is compared after the restart of the leader.
 generate() {
     limited 120 "$BITTY" generate --node 127.0.0.1:50551 --cluster-token tok --data-dir "$DATA/client" \
-        --prompt "Name three colours." --seed 7 --max-tokens 24 --no-draft 2> "$WORK/client.log"
+        --prompt "Name three colours." --seed 7 --max-tokens 24 --no-draft "$@" 2> "$WORK/client.log"
 }
 # the nodes need a moment to load and to find each other: ask until both layer ranges answer
 generate_when_ready() {
@@ -81,6 +81,12 @@ leader
 PIDS+=("$!")
 first="$(generate_when_ready)" || die "no text from two nodes"
 echo "$first"
+
+echo "== hidden states in 8 and 4 bits"
+for wire in q8 q4; do
+    small="$(generate --wire "$wire")" || die "no text with --wire $wire"
+    [ -n "$small" ] || die "empty text with --wire $wire"
+done
 
 echo "== draft model"
 # the model is its own draft here: nearly every guess is right, so a pass yields several tokens

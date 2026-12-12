@@ -1212,6 +1212,15 @@ impl NetworkCoordinator {
             self.open_guess_history(model_path, codec.vocab_size());
         }
         let take_back_limit = StageOptions::from_env().rollback as usize;
+        // how the hidden states of this request go between the workers: the request says,
+        // or the leader's BITTY_WIRE; every worker answers the way it was sent to
+        let wire = if request.wire.is_empty() {
+            std::env::var("BITTY_WIRE")
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            request.wire.clone()
+        };
         let (mut text_guessed, mut text_kept) = (0usize, 0usize);
         let mut text_lookup = TextLookup::new();
         let mut request_guesses = RequestGuesses::default();
@@ -1322,6 +1331,7 @@ impl NetworkCoordinator {
                 payload,
             );
             activation.every_row = !guesses.is_empty();
+            activation.wire = wire.clone();
             if rewind {
                 activation.rewind_to = fed as u32;
             }
@@ -1372,6 +1382,7 @@ impl NetworkCoordinator {
                                     token.to_le_bytes().to_vec(),
                                 );
                                 guess.guess = true;
+                                guess.wire = wire.clone();
                                 Self::chain_send(first, endpoints, &guess).await?;
                                 flying = Some(step + 1);
                                 ahead = Some(token);

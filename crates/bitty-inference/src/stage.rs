@@ -68,6 +68,20 @@ pub struct StageOptions {
     /// reads both. Exact with `round_f16`; without it, on Qwen3.5-0.8B cut in three it moved
     /// the best logits by up to 0.45.
     pub wire_f16: bool,
+    /// Sends the hidden states in fewer bits than f16 (`BITTY_WIRE=q8` or `q4`), in blocks of
+    /// 32 values with one f16 scale each. Not exact: the text can change with where the model
+    /// is cut. Every stage reads every format whatever this says.
+    pub wire: Wire,
+}
+
+/// How the hidden states go to the next stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wire {
+    /// f16 or f32, as `wire_f16` says.
+    #[default]
+    Plain,
+    Q8,
+    Q4,
 }
 
 impl StageOptions {
@@ -104,6 +118,11 @@ impl StageOptions {
         // way, and `BITTY_WIRE_F16` decides the wire alone
         options.round_f16 = read("BITTY_ROUND_F16").is_none_or(|value| value != 0);
         options.wire_f16 = read("BITTY_WIRE_F16").map_or(options.round_f16, |value| value != 0);
+        options.wire = match std::env::var("BITTY_WIRE").ok().as_deref().map(str::trim) {
+            Some("q8") => Wire::Q8,
+            Some("q4") => Wire::Q4,
+            _ => Wire::Plain,
+        };
         options
     }
 }
@@ -137,6 +156,7 @@ impl Default for StageOptions {
             rollback: DEFAULT_ROLLBACK,
             round_f16: false,
             wire_f16: false,
+            wire: Wire::Plain,
         }
     }
 }
@@ -204,6 +224,86 @@ fn f32_to_f16_bytes(values: &[f32]) -> Vec<u8> {
         .iter()
         .flat_map(|value| half::f16::from_f32(*value).to_le_bytes())
         .collect()
+}
+
+/// Values in a block of the 8-bit wire format.
+const Q8_BLOCK: usize = 32;
+/// Bytes of a block: the f16 scale, then one signed byte for each value.
+const Q8_BLOCK_BYTES: usize = 2 + Q8_BLOCK;
+
+/// Hidden states in the 8-bit wire format: for each block of 32 values the largest magnitude
+/// becomes 127. A large value spoils only the precision of its own block.
+fn f32_to_q8_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() / Q8_BLOCK * Q8_BLOCK_BYTES);
+    for block in values.chunks(Q8_BLOCK) {
+        let largest = block.iter().fold(0f32, |most, value| most.max(value.abs()));
+        let scale = half::f16::from_f32(largest / 127.0);
+        let step = scale.to_f32();
+        out.extend_from_slice(&scale.to_le_bytes());
+        for value in block {
+            let q = if step > 0.0 {
+                (value / step).round().clamp(-127.0, 127.0)
+            } else {
+                0.0
+            };
+            out.push(q as i8 as u8);
+        }
+    }
+    out
+}
+
+fn q8_to_f32_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() / Q8_BLOCK_BYTES * Q8_BLOCK * 4);
+    for block in bytes.chunks_exact(Q8_BLOCK_BYTES) {
+        let step = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+        for q in &block[2..] {
+            out.extend_from_slice(&(*q as i8 as f32 * step).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Bytes of a block of the 4-bit wire format: the f16 scale, then two values in each byte.
+const Q4_BLOCK_BYTES: usize = 2 + Q8_BLOCK / 2;
+
+/// Hidden states in the 4-bit wire format: for each block of 32 values the largest magnitude
+/// becomes 7, the others the nearest of -7..7.
+fn f32_to_q4_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() / Q8_BLOCK * Q4_BLOCK_BYTES);
+    for block in values.chunks(Q8_BLOCK) {
+        let largest = block.iter().fold(0f32, |most, value| most.max(value.abs()));
+        let scale = half::f16::from_f32(largest / 7.0);
+        let step = scale.to_f32();
+        out.extend_from_slice(&scale.to_le_bytes());
+        let level = |value: f32| -> u8 {
+            let q = if step > 0.0 {
+                (value / step).round().clamp(-7.0, 7.0)
+            } else {
+                0.0
+            };
+            (q as i8 as u8) & 0x0f
+        };
+        for pair in block.chunks(2) {
+            let low = level(pair[0]);
+            let high = pair.get(1).map_or(0, |value| level(*value));
+            out.push(low | (high << 4));
+        }
+    }
+    out
+}
+
+fn q4_to_f32_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() / Q4_BLOCK_BYTES * Q8_BLOCK * 4);
+    // a 4-bit two's complement value, -8..7
+    let signed = |nibble: u8| -> f32 { (((nibble << 4) as i8) >> 4) as f32 };
+    for block in bytes.chunks_exact(Q4_BLOCK_BYTES) {
+        let step = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+        for byte in &block[2..] {
+            out.extend_from_slice(&(signed(byte & 0x0f) * step).to_le_bytes());
+            out.extend_from_slice(&(signed(byte >> 4) * step).to_le_bytes());
+        }
+    }
+    out
 }
 
 fn f16_to_f32_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -647,9 +747,19 @@ impl LayerExecutor for StageExecutor {
                 }
                 activation.payload.len() / 4
             } else {
-                // the engine reads f32: hidden states that came as f16 are widened here
+                // the engine reads f32: hidden states that came as f16 or 8 bits are widened here
                 if activation.dtype == ActivationDType::Fp16 {
                     activation.payload = f16_to_f32_bytes(&activation.payload);
+                    activation.dtype = ActivationDType::F32;
+                } else if activation.dtype == ActivationDType::Q8
+                    && activation.payload.len() % Q8_BLOCK_BYTES == 0
+                {
+                    activation.payload = q8_to_f32_bytes(&activation.payload);
+                    activation.dtype = ActivationDType::F32;
+                } else if activation.dtype == ActivationDType::Q4
+                    && activation.payload.len() % Q4_BLOCK_BYTES == 0
+                {
+                    activation.payload = q4_to_f32_bytes(&activation.payload);
                     activation.dtype = ActivationDType::F32;
                 }
                 let row = hidden_size * 4;
@@ -802,9 +912,26 @@ impl LayerExecutor for StageExecutor {
             };
             let (rewind_to, every_row, guess) =
                 (activation.rewind_to, activation.every_row, activation.guess);
+            let request_wire = activation.wire.clone();
             // hidden states go to the next stage, logits of the whole vocabulary to the leader
             let hidden = shape.len() == 2;
-            let (dtype, payload) = if hidden && this.options.wire_f16 {
+            let rows_fit_blocks = shape
+                .last()
+                .is_some_and(|width| *width as usize % Q8_BLOCK == 0);
+            let small = hidden && rows_fit_blocks;
+            // the request says how, as the leader chose for it; else the setting of this stage
+            let wire = match activation.wire.as_str() {
+                "q8" => Wire::Q8,
+                "q4" => Wire::Q4,
+                "f16" => Wire::Plain,
+                _ => this.options.wire,
+            };
+            let f16 = this.options.wire_f16 || activation.wire == "f16";
+            let (dtype, payload) = if small && wire == Wire::Q8 {
+                (ActivationDType::Q8, f32_to_q8_bytes(&values))
+            } else if small && wire == Wire::Q4 {
+                (ActivationDType::Q4, f32_to_q4_bytes(&values))
+            } else if hidden && f16 {
                 (ActivationDType::Fp16, f32_to_f16_bytes(&values))
             } else {
                 let mut payload = Vec::with_capacity(values.len() * 4);
@@ -826,6 +953,7 @@ impl LayerExecutor for StageExecutor {
             output.rewind_to = rewind_to;
             output.every_row = every_row;
             output.guess = guess;
+            output.wire = request_wire;
             Ok(output)
         })
         .await
@@ -923,6 +1051,56 @@ impl LayerExecutor for StageExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn q8_wire_keeps_each_value_within_half_a_step_of_its_block() {
+        let mut values: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
+        values[40] = 900.0; // a large value spoils only its own block
+        let bytes = super::f32_to_q8_bytes(&values);
+        assert_eq!(bytes.len(), 3 * super::Q8_BLOCK_BYTES);
+        let back: Vec<f32> = super::q8_to_f32_bytes(&bytes)
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for (block, (a, b)) in values.chunks(32).zip(back.chunks(32)).enumerate() {
+            let step = a.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            for (x, y) in a.iter().zip(b) {
+                assert!(
+                    (x - y).abs() <= step * 0.51 + 1e-3,
+                    "block {block}: {x} came back as {y}"
+                );
+            }
+        }
+        assert!(
+            (back[0] - values[0]).abs() < 0.02,
+            "the first block kept its own scale"
+        );
+        assert!(super::q8_to_f32_bytes(&super::f32_to_q8_bytes(&[0.0; 32]))
+            .iter()
+            .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn q4_wire_keeps_each_value_within_half_a_step_of_its_block() {
+        let mut values: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
+        values[40] = -900.0;
+        let bytes = super::f32_to_q4_bytes(&values);
+        assert_eq!(bytes.len(), 3 * super::Q4_BLOCK_BYTES);
+        let back: Vec<f32> = super::q4_to_f32_bytes(&bytes)
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for (block, (a, b)) in values.chunks(32).zip(back.chunks(32)).enumerate() {
+            let step = a.iter().fold(0f32, |m, v| m.max(v.abs())) / 7.0;
+            for (x, y) in a.iter().zip(b) {
+                assert!(
+                    (x - y).abs() <= step * 0.51 + 1e-2,
+                    "block {block}: {x} came back as {y}"
+                );
+            }
+        }
+        assert!(back[40] < -890.0, "the largest value keeps its sign");
+    }
+
     use super::engine_gpu_layers;
 
     #[test]

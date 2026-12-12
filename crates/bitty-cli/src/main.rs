@@ -192,6 +192,9 @@ struct GenerateOptions {
     draft_tokens: i32,
     /// Send the draft's guess for the next token behind every token.
     pipeline: bool,
+    /// How the hidden states go between the workers: q8, q4, f16, or empty for the leader's
+    /// default.
+    wire: String,
     /// Token of the cluster, for a scheduler reached over plain TCP.
     cluster_token: Option<String>,
 }
@@ -2016,6 +2019,7 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
                     thinking: config.options.thinking,
                     draft_tokens: config.options.draft_tokens,
                     pipeline: config.options.pipeline,
+                    wire: config.options.wire.clone(),
                 },
             )
             .await?;
@@ -2044,6 +2048,7 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
                 thinking: config.options.thinking,
                 draft_tokens: config.options.draft_tokens,
                 pipeline: config.options.pipeline,
+                wire: config.options.wire.clone(),
             },
             config.options.cluster_token.as_deref().unwrap_or_default(),
         ))
@@ -2348,6 +2353,14 @@ fn parse_node(args: &mut impl Iterator<Item = String>) -> Result<NodeConfig, Str
 }
 
 /// `--draft N`: how many tokens the draft model guesses for one pass, 0 for none.
+fn parse_wire(args: &mut impl Iterator<Item = String>) -> Result<String, String> {
+    let value = required_next(args, "--wire")?;
+    match value.as_str() {
+        "q8" | "q4" | "f16" => Ok(value),
+        other => Err(format!("--wire takes q8, q4 or f16, not {other}")),
+    }
+}
+
 fn parse_draft(args: &mut impl Iterator<Item = String>) -> Result<i32, String> {
     let tokens: u16 = parse_next(args, "--draft")?;
     Ok(if tokens == 0 { -1 } else { i32::from(tokens) })
@@ -2376,6 +2389,7 @@ fn parse_generate(args: &mut impl Iterator<Item = String>) -> Result<GenerateCon
             "--draft" => config.options.draft_tokens = parse_draft(args)?,
             "--no-draft" => config.options.draft_tokens = -1,
             "--pipeline" => config.options.pipeline = true,
+            "--wire" => config.options.wire = parse_wire(args)?,
             "--cluster-token" => {
                 config.options.cluster_token = Some(required_next(args, "--cluster-token")?)
             }
@@ -2459,6 +2473,7 @@ fn parse_run(args: &mut impl Iterator<Item = String>) -> Result<RunConfig, Strin
             "--draft" => config.options.draft_tokens = parse_draft(args)?,
             "--no-draft" => config.options.draft_tokens = -1,
             "--pipeline" => config.options.pipeline = true,
+            "--wire" => config.options.wire = parse_wire(args)?,
             "--num-ctx" | "--system" | "--template" => {
                 let _ = required_next(args, arg.as_str()).ok();
             }
@@ -4123,7 +4138,7 @@ fn print_help() {
     println!("  bitty node --join 'iroh://INVITE' --model PATH");
     println!("  bitty node --no-iroh --join HOST:PORT --model PATH");
     println!("  bitty generate --prompt TEXT [--node TARGET] [--max-tokens N] [--temperature T]");
-    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--cluster-token TOKEN]");
+    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|f16] [--cluster-token TOKEN]");
     println!("  bitty chat [MODEL] [--prompt TEXT] [--node TARGET]");
     println!("  bitty status [--node TARGET]");
     println!(

@@ -80,6 +80,9 @@ message ActivationTensor {
   // The tokens of the payload are a guess: the request may be told to go back to where
   // they start, and a worker may be told to stop working on them (see ChainStep.cancel).
   bool guess = 12;
+  // How the hidden states of this request go from stage to stage: "q8" or "q4" in blocks of
+  // 32 values, "f16", or empty for what each stage is set to. Every stage answers the same way.
+  string wire = 13;
 }
 
 message TokenOutput {
@@ -125,6 +128,9 @@ message GenerateRequest {
   // Start each token from the guess of the draft model while the workers are still on the
   // token before it. A wrong guess is stopped and run again.
   bool pipeline = 12;
+  // How the hidden states go between the workers: "q8", "q4", "f16", or empty for the
+  // leader's default (BITTY_WIRE).
+  string wire = 13;
 }
 
 message GenerateResponse {

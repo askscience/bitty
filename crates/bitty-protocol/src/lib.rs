@@ -381,6 +381,12 @@ pub enum ActivationDType {
     /// [`ActivationDType::TopLogits`] for every token of the payload: each row is a
     /// little-endian u32 count followed by that many pairs.
     TopLogitRows,
+    /// Hidden states in blocks of 32 values: a little-endian f16 scale, then 32 signed bytes
+    /// (the layout of Q8_0). 34 bytes for 32 values.
+    Q8,
+    /// Hidden states in blocks of 32 values: a little-endian f16 scale, then 16 bytes of two
+    /// signed 4-bit values each, the even value in the low half. 18 bytes for 32 values.
+    Q4,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -403,6 +409,10 @@ pub struct ActivationTensor {
     /// The tokens of the payload are a guess that may be taken back.
     #[serde(default)]
     pub guess: bool,
+    /// How the hidden states of the request go between stages: "q8", "q4", "f16", or empty
+    /// for what each stage is set to.
+    #[serde(default)]
+    pub wire: String,
 }
 
 impl ActivationTensor {
@@ -429,6 +439,7 @@ impl ActivationTensor {
             rewind_to: 0,
             every_row: false,
             guess: false,
+            wire: String::new(),
         }
     }
 
@@ -724,6 +735,8 @@ impl From<&ActivationTensor> for pb::ActivationTensor {
                 ActivationDType::Tokens => "tokens",
                 ActivationDType::TopLogits => "top_logits",
                 ActivationDType::TopLogitRows => "top_logit_rows",
+                ActivationDType::Q8 => "q8",
+                ActivationDType::Q4 => "q4",
             }
             .into(),
             payload: activation.payload.clone(),
@@ -732,6 +745,7 @@ impl From<&ActivationTensor> for pb::ActivationTensor {
             rewind_to: activation.rewind_to,
             every_row: activation.every_row,
             guess: activation.guess,
+            wire: activation.wire.clone(),
         }
     }
 }
@@ -748,6 +762,8 @@ impl TryFrom<pb::ActivationTensor> for ActivationTensor {
             "tokens" => ActivationDType::Tokens,
             "top_logits" => ActivationDType::TopLogits,
             "top_logit_rows" => ActivationDType::TopLogitRows,
+            "q8" => ActivationDType::Q8,
+            "q4" => ActivationDType::Q4,
             other => return Err(ProtocolConversionError::UnknownDType(other.into())),
         };
         let activation = Self {
@@ -763,6 +779,7 @@ impl TryFrom<pb::ActivationTensor> for ActivationTensor {
             rewind_to: activation.rewind_to,
             every_row: activation.every_row,
             guess: activation.guess,
+            wire: activation.wire,
         };
         validation::validate_activation_tensor(&activation)?;
         Ok(activation)
@@ -1026,6 +1043,7 @@ mod tests {
             rewind_to: 0,
             every_row: false,
             guess: false,
+            wire: String::new(),
         })
         .unwrap_err();
 
@@ -1047,6 +1065,7 @@ mod tests {
             rewind_to: 0,
             every_row: false,
             guess: false,
+            wire: String::new(),
         })
         .unwrap_err();
 

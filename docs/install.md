@@ -217,6 +217,17 @@ file. Every stage rounds the residual stream to f16 after every layer, so the
 machines send each other half the data without changing the text;
 `BITTY_ROUND_F16=0` on every node turns that off. See [engine/README.md](../engine/README.md).
 
+The hidden states can also go in 8 or 4 bits, in blocks of 32 values with one
+f16 scale each: 8.5 KB a token for Qwen4 in q8 and 4.5 KB in q4, against 16 KB
+in f16. It matters most on links through a relay, where reading a long prompt
+waits for the bytes. The leader chooses for each request: `--wire q8` or
+`--wire q4` on `bitty generate` and `bitty run`, or `BITTY_WIRE=q8`/`q4` on the
+leader for every request. The first stage sends in that format and every stage
+after it answers the same way, so nothing is set on the other machines. The text
+is no longer the same wherever the model is cut: on Qwen4 cut in two, q8 kept
+three answers in six word for word and changed the others to other words of the
+same sense.
+
 `BITTY_ALL_NODES=1` on the leader does the opposite: every machine that can
 hold a layer gets some, near or far, fast or slow. It is for tests, to measure
 a ring of all the machines; a far or slow machine usually makes it slower.
