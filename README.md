@@ -167,6 +167,16 @@ Friendly alias for interactive model use.
 bitty chat bitnet-b1.58
 ```
 
+On a cluster each message is a question on its own. `/memory on` keeps the
+conversation: the leader remembers it and the machines go on from where they
+stopped, so a new message reads only itself, not everything said before.
+`/memory off` goes back to questions on their own, `/clear` starts the
+conversation again, `/help` lists the commands. With `bitty generate`,
+`--conversation NAME` does the same for scripts: every request with the same
+name goes on from the ones before.
+
+On a cluster the text appears as it is written, also through Iroh.
+
 `bitty ls` or `bitty list`
 
 Lists models installed under `~/.bitty/models`.

@@ -299,6 +299,20 @@ another. The workers keep the order they receive, so the text is the same as
 with the prompt in one pass. With the head on the leader, the pieces go through
 the head in order too.
 
+### Conversations the workers keep
+
+A request with a conversation name (`--conversation NAME`, or `/memory on` in
+`bitty chat`) is the next message of that conversation. The leader keeps its
+text and the workers keep their state of it, so the next message goes on from
+where they stopped: the end of the last answer and the new message in the words
+of the chat template, and nothing said before is read again. The leader keeps
+three conversations (`BITTY_KEPT_CONVERSATIONS`), each a session on every worker,
+which has four; the least recently used goes first, and one nobody went on with
+for 30 minutes. When the workers no longer hold it (a restart, a session pushed
+out, a new plan), the leader reads the whole conversation again from its text;
+a turn that fails loses its message, not the conversation. The leader keeps them
+in memory only: a leader that restarts has forgotten them.
+
 ### Guesses from text
 
 The leader also guesses with no model at all, from text it has already seen, and

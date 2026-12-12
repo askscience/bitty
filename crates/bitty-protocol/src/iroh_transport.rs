@@ -11,6 +11,10 @@ pub const SCHEDULER_REGISTER_WORKER: u8 = 1;
 pub const SCHEDULER_HEARTBEAT: u8 = 2;
 pub const SCHEDULER_GENERATE: u8 = 3;
 pub const SCHEDULER_CLUSTER_STATUS: u8 = 4;
+/// A generate request answered one frame per token as the tokens come, then the end of the
+/// stream. A leader from before it answers with an error, and the caller asks again with
+/// [`SCHEDULER_GENERATE`].
+pub const SCHEDULER_GENERATE_STREAM: u8 = 5;
 
 pub const WORKER_FORWARD_ACTIVATION: u8 = 1;
 pub const WORKER_FINAL_LOGITS: u8 = 2;
@@ -169,6 +173,35 @@ pub async fn read_frame(
 ) -> Result<IrohFrame, IrohTransportError> {
     let bytes = recv.read_to_end(limit + 4).await?;
     decode_frame(&bytes, limit)
+}
+
+/// The next of several frames on a stream, or `None` at its end.
+pub async fn read_next_frame(
+    recv: &mut RecvStream,
+    limit: usize,
+) -> Result<Option<IrohFrame>, IrohTransportError> {
+    let mut length = [0u8; 4];
+    match recv.read_exact(&mut length).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(err) => return Err(IrohTransportError::Remote(err.to_string())),
+    }
+    let body_len = u32::from_be_bytes(length) as usize;
+    if body_len > limit {
+        return Err(IrohTransportError::FrameTooLarge(body_len));
+    }
+    let mut bytes = vec![0u8; 4 + body_len];
+    bytes[..4].copy_from_slice(&length);
+    recv.read_exact(&mut bytes[4..])
+        .await
+        .map_err(|err| IrohTransportError::Remote(err.to_string()))?;
+    let frame = decode_frame(&bytes, limit)?;
+    if frame.op == ERROR_OP {
+        return Err(IrohTransportError::Remote(
+            String::from_utf8_lossy(&frame.payload).into_owned(),
+        ));
+    }
+    Ok(Some(frame))
 }
 
 pub fn encode_frame(frame: &IrohFrame) -> Result<Vec<u8>, IrohTransportError> {

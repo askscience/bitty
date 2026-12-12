@@ -71,6 +71,8 @@ pub struct NetworkCoordinator {
     /// cross. The time a worker measures to register can be far off (a machine next door
     /// read 135 ms, its link 3 ms), and the plan keeps near machines together on this.
     link_rtts: Arc<std::sync::Mutex<HashMap<NodeId, f64>>>,
+    /// The conversations whose state the workers keep, by the name the client gave them.
+    conversations: Arc<std::sync::Mutex<HashMap<String, KeptConversation>>>,
     /// The worker that runs beside this coordinator, on the same machine.
     local_node: Option<NodeId>,
     /// The lower quantizations of the model the nodes can fetch, with their size against the
@@ -144,6 +146,41 @@ fn prefill_piece() -> Option<usize> {
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(64);
     (piece > 0).then_some(piece)
+}
+
+/// A conversation whose state the workers keep, to go on from where they stopped.
+#[derive(Debug)]
+struct KeptConversation {
+    /// The name the workers know it by.
+    run_id: String,
+    /// The whole text so far, without the end of the last answer.
+    tokens: Vec<u32>,
+    /// The tokens the workers hold, and whether they hold guesses after them that were wrong.
+    held: usize,
+    rewind: bool,
+    /// The number of the next pass.
+    next_step: u32,
+    /// The plan of the ring it was read on.
+    plan: String,
+    used: Instant,
+}
+
+
+/// Whether a worker failed because it does not hold the state of the request: it restarted,
+/// or its engine pushed the session out for others.
+fn lost_state(message: &str) -> bool {
+    message.contains("no state on this stage") || message.contains("session")
+}
+/// A conversation nobody went on with for this long is dropped.
+const CONVERSATION_IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// Conversations kept at most (`BITTY_KEPT_CONVERSATIONS`): each holds a session on every
+/// worker, which has four, so requests on their own still have one.
+fn kept_conversation_limit() -> usize {
+    std::env::var("BITTY_KEPT_CONVERSATIONS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(3)
 }
 
 /// The keys of the pieces of a prompt after the first: far above any pass of a request.
@@ -423,6 +460,7 @@ impl NetworkCoordinator {
             head: Arc::default(),
             head_file: Arc::default(),
             link_rtts: Arc::default(),
+            conversations: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
             first_stage_layers: 1,
@@ -1411,7 +1449,27 @@ impl NetworkCoordinator {
         let codec = self.text_codec(model_path).await?;
         let text_error =
             |err: bitty_inference::StageProcessError| Status::internal(err.to_string());
-        let mut current_input = if !request.prompt_tokens.is_empty() {
+        // A conversation the workers already hold goes on from where they stopped: the text
+        // so far, then the end of the last answer and the new message, of which only what
+        // they do not hold is read.
+        let conversation = request.conversation.trim().to_string();
+        let mut resume = if conversation.is_empty() {
+            None
+        } else {
+            self.conversations
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&conversation)
+        };
+        let mut current_input = if let Some(kept) = &resume {
+            let mut tokens = kept.tokens.clone();
+            tokens.extend(
+                codec
+                    .next_turn_tokens(&request.prompt, request.thinking)
+                    .map_err(text_error)?,
+            );
+            tokens
+        } else if !request.prompt_tokens.is_empty() {
             request.prompt_tokens
         } else if request.raw {
             codec.tokenize(&request.prompt).map_err(text_error)?
@@ -1451,7 +1509,9 @@ impl NetworkCoordinator {
 
         let mut route = self.chain_route(&assignments).await;
         // the name the workers know the request by; it changes when the request starts again
-        let mut run_id = request_id.clone();
+        let mut run_id = resume
+            .as_ref()
+            .map_or_else(|| request_id.clone(), |kept| kept.run_id.clone());
 
         let mut outputs = Vec::with_capacity(max_new_tokens as usize);
         let mut failure = None;
@@ -1470,9 +1530,12 @@ impl NetworkCoordinator {
         // goes out right behind every token, as a pass of its own. While the last worker
         // still works on the token, the first one already works on the guess. A right
         // guess is half done when its turn comes; a wrong one is taken back.
+        // not in a kept conversation: a guess still on its way at the end would be in the
+        // state the workers keep
         let pipeline = (request.pipeline || pipeline_wanted())
             && request.draft_tokens >= 0
-            && worker_clients.len() > 1;
+            && worker_clients.len() > 1
+            && conversation.is_empty();
         let (mut draft, draft_tokens) = self
             .draft_for(
                 if pipeline {
@@ -1544,13 +1607,35 @@ impl NetworkCoordinator {
             .collect::<Vec<_>>()
             .join(", ");
         self.tuning().follow_plan(&plan_key);
+        // a conversation kept on another plan is read again from its start
+        if resume.as_ref().is_some_and(|kept| kept.plan != plan_key) {
+            println!("bitty-coordinator: the plan changed since the conversation was kept: it is read again");
+            for client in &mut worker_clients {
+                let _ = client
+                    .cleanup(bitty_protocol::pb::CleanupRequest {
+                        request_id: run_id.clone(),
+                    })
+                    .await;
+            }
+            resume = None;
+            run_id = request_id.clone();
+        }
         // how many of them the workers hold
-        let mut fed = 0usize;
+        let mut fed = resume.as_ref().map_or(0, |kept| kept.held);
         // the workers hold guesses after `fed` that were wrong
-        let mut rewind = false;
+        let mut rewind = resume.as_ref().is_some_and(|kept| kept.rewind);
         let (mut guessed, mut kept) = (0usize, 0usize);
         let mut first_pass_tokens = 0usize;
-        let mut step = 0u32;
+        // the passes of a kept conversation go on from its last number
+        let mut first_step = resume.as_ref().map_or(0, |kept| kept.next_step);
+        let mut step = first_step;
+        if let Some(kept) = &resume {
+            println!(
+                "bitty-coordinator: the conversation goes on: {} tokens held, {} to read",
+                kept.held,
+                text_tokens.len() - kept.held
+            );
+        }
         let mut produced = 0u32;
         'passes: while produced < max_new_tokens {
             let started = Instant::now();
@@ -1779,7 +1864,7 @@ impl NetworkCoordinator {
                     // Not behind the prompt: its pass is the one that may start again. And
                     // not when this pass chooses the last token.
                     let model = draft.as_ref().filter(|_| {
-                        pipeline && pending.len() == 1 && step > 0 && produced + 1 < max_new_tokens
+                        pipeline && pending.len() == 1 && step > first_step && produced + 1 < max_new_tokens
                     });
                     if let Some(model) = model {
                         let (model, codec) = (model.clone(), codec.clone());
@@ -1834,7 +1919,7 @@ impl NetworkCoordinator {
                         if trace {
                             pass_hops = micros.clone();
                         }
-                        if step > 0 {
+                        if step > first_step {
                             for (total, micros) in hop_micros.iter_mut().zip(micros) {
                                 *total += micros;
                             }
@@ -1845,6 +1930,30 @@ impl NetworkCoordinator {
                     // request can start again the old way. After a timeout a worker may
                     // still be busy, and later in the text the workers hold a state
                     // that cannot be replayed.
+                    // the workers no longer hold the conversation (a restart, or a session
+                    // pushed out by others): it is read again from its start
+                    Err(err)
+                        if first_step > 0 && step == first_step && lost_state(err.message()) =>
+                    {
+                        println!(
+                            "bitty-coordinator: the workers no longer hold the conversation ({}); it is read again",
+                            err.message()
+                        );
+                        for client in &mut worker_clients {
+                            let _ = client
+                                .cleanup(bitty_protocol::pb::CleanupRequest {
+                                    request_id: run_id.clone(),
+                                })
+                                .await;
+                        }
+                        run_id = format!("{request_id}-again");
+                        fed = 0;
+                        rewind = false;
+                        step = 0;
+                        first_step = 0;
+                        resume = None;
+                        continue;
+                    }
                     Err(err) if step == 0 && err.code() != tonic::Code::DeadlineExceeded => {
                         eprintln!(
                             "bitty-coordinator: the workers could not pass the token to each other ({}); every worker answers the coordinator until the cluster changes",
@@ -1874,7 +1983,7 @@ impl NetworkCoordinator {
                     let hop_started = Instant::now();
                     match client.forward_activation(&activation).await {
                         Ok(output) => {
-                            if step > 0 {
+                            if step > first_step {
                                 hop_micros[index] += hop_started.elapsed().as_micros() as u64;
                             }
                             activation = output
@@ -1923,7 +2032,7 @@ impl NetworkCoordinator {
                         break;
                     }
                 }
-                if step > 0 {
+                if step > first_step {
                     head_micros += head_started.elapsed().as_micros() as u64;
                 }
             }
@@ -2037,7 +2146,7 @@ impl NetworkCoordinator {
                     break;
                 }
             }
-            if step > 0 {
+            if step > first_step {
                 token_micros += started.elapsed().as_micros() as u64;
             } else {
                 first_pass_tokens = outputs.len();
@@ -2071,7 +2180,7 @@ impl NetworkCoordinator {
                 if !done {
                     tuning.record_head(head_promised, accepted);
                 }
-                if step > 0 {
+                if step > first_step {
                     tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
                 }
             } else if guess_source == "earlier answers" {
@@ -2081,7 +2190,7 @@ impl NetworkCoordinator {
                 if !done {
                     tuning.record_history(history_promised, accepted);
                 }
-                if step > 0 {
+                if step > first_step {
                     tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
                 }
             } else if guess_source != "the draft model" {
@@ -2094,7 +2203,7 @@ impl NetworkCoordinator {
                     request_guesses.record(guesses.len(), accepted);
                     tuning.record_outcome(guesses.len(), accepted);
                 }
-                if step > 0 && (guess_mode != GuessCacheMode::Off || mtp_want > 0) {
+                if step > first_step && (guess_mode != GuessCacheMode::Off || mtp_want > 0) {
                     tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
                 }
             }
@@ -2176,7 +2285,88 @@ impl NetworkCoordinator {
                 }
             }
         }
-        if head_here {
+        // A conversation that went well is kept: its text, and where the workers are in it.
+        // The least recently used goes past the limit, and one nobody went on with for long.
+        let keep = !conversation.is_empty() && failure.is_none();
+        let mut dropped = Vec::new();
+        if keep {
+            let mut tokens = text_tokens.clone();
+            // the next turn starts with the end of this answer, in the template's words
+            if tokens.last().is_some_and(|token| codec.is_end(*token)) {
+                tokens.pop();
+            }
+            let held = fed.min(tokens.len());
+            let mut kept_conversations = self
+                .conversations
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            kept_conversations.insert(
+                conversation.clone(),
+                KeptConversation {
+                    run_id: run_id.clone(),
+                    tokens,
+                    held,
+                    rewind: rewind || held < fed,
+                    next_step: step + 1,
+                    plan: plan_key.clone(),
+                    used: Instant::now(),
+                },
+            );
+            kept_conversations.retain(|_, kept| {
+                let fresh = kept.used.elapsed() < CONVERSATION_IDLE;
+                if !fresh {
+                    dropped.push(kept.run_id.clone());
+                }
+                fresh
+            });
+            while kept_conversations.len() > kept_conversation_limit() {
+                let Some(oldest) = kept_conversations
+                    .iter()
+                    .min_by_key(|(_, kept)| kept.used)
+                    .map(|(name, _)| name.clone())
+                else {
+                    break;
+                };
+                if let Some(kept) = kept_conversations.remove(&oldest) {
+                    dropped.push(kept.run_id);
+                }
+            }
+        } else if let Some(mut kept) = resume.take() {
+            // A turn that failed loses its message, not the conversation: the next one reads
+            // the text so far again, since the workers may hold part of this turn.
+            kept.plan.clear();
+            kept.used = Instant::now();
+            self.conversations
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(conversation.clone(), kept);
+        }
+        for old in &dropped {
+            for client in &mut worker_clients {
+                let _ = client
+                    .cleanup(bitty_protocol::pb::CleanupRequest {
+                        request_id: old.clone(),
+                    })
+                    .await;
+            }
+        }
+        if head_here && !dropped.is_empty() {
+            let (head, dropped) = (self.head.clone(), dropped.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(head) = head
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .as_mut()
+                {
+                    for old in &dropped {
+                        head.end(old);
+                    }
+                }
+            })
+            .await;
+        }
+
+        if head_here && !keep {
             let (head, request) = (self.head.clone(), run_id.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 if let Some(head) = head
@@ -2233,7 +2423,7 @@ impl NetworkCoordinator {
                 },
                 outputs.len(),
                 generation_started.elapsed().as_secs_f64(),
-                step,
+                step - first_step,
                 kept,
                 guessed,
                 text_kept,
@@ -2250,12 +2440,14 @@ impl NetworkCoordinator {
         }
 
         for client in &mut worker_clients {
-            let _ = client
-                .cleanup(bitty_protocol::pb::CleanupRequest {
-                    request_id: run_id.clone(),
-                })
-                .await;
-            if run_id != request_id {
+            if !keep {
+                let _ = client
+                    .cleanup(bitty_protocol::pb::CleanupRequest {
+                        request_id: run_id.clone(),
+                    })
+                    .await;
+            }
+            if run_id != request_id && !(keep && resume.is_some()) {
                 let _ = client
                     .cleanup(bitty_protocol::pb::CleanupRequest {
                         request_id: request_id.clone(),

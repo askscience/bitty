@@ -78,9 +78,13 @@ generate_when_ready() {
 
 echo "== two nodes"
 leader
-"$BITTY" node --no-iroh --model "$MODEL" --layers 24 --join 127.0.0.1:50551 --listen 127.0.0.1:50571 \
-    --node-id n1 --cluster-token tok --data-dir "$DATA/n1" > "$WORK/n1.log" 2>&1 &
-PIDS+=("$!")
+worker() {
+    "$BITTY" node --no-iroh --model "$MODEL" --layers 24 --join 127.0.0.1:50551 --listen 127.0.0.1:50571 \
+        --node-id n1 --cluster-token tok --data-dir "$DATA/n1" >> "$WORK/n1.log" 2>&1 &
+    WORKER=$!
+    PIDS+=("$WORKER")
+}
+worker
 first="$(generate_when_ready)" || die "no text from two nodes"
 echo "$first"
 
@@ -89,6 +93,31 @@ for wire in q8 q4 q3 q2; do
     small="$(generate --wire "$wire")" || die "no text with --wire $wire"
     [ -n "$small" ] || die "empty text with --wire $wire"
 done
+
+echo "== a conversation the workers keep"
+said="$(generate --conversation smoke-chat)" || die "no text in the first turn of a conversation"
+[ -n "$said" ] || die "empty first turn"
+again="$(generate --conversation smoke-chat --prompt "And three more.")" || die "no text in the second turn"
+[ -n "$again" ] || die "empty second turn"
+grep -q "the conversation goes on" "$WORK/n0.log" || die "the second turn did not go on from the first"
+# a worker that restarts has lost the conversation: the leader reads it again
+kill "$WORKER"
+sleep 2
+worker
+joined=0
+for _ in $(seq 1 30); do
+    [ "$(grep -c "joined scheduler" "$WORK/n1.log")" -ge 2 ] && joined=1 && break
+    sleep 2
+done
+[ "$joined" = 1 ] || die "the worker did not come back"
+third=""
+for _ in $(seq 1 30); do
+    third="$(generate --conversation smoke-chat --prompt "Which one is the warmest?")" && [ -n "$third" ] && break
+    sleep 2
+done
+[ -n "$third" ] || die "no text after the worker lost the conversation"
+grep -qE "no longer hold the conversation|plan changed since the conversation" "$WORK/n0.log" \
+    || die "the leader did not read the conversation again"
 
 echo "== draft model"
 # the model is its own draft here: nearly every guess is right, so a pass yields several tokens
@@ -155,11 +184,12 @@ kill "$LEADER"
 sleep 3
 # from here on the prompt goes in pieces of four tokens, one behind the other: the same text
 export BITTY_PREFILL_PIECE=4
+joins="$(grep -c "joined scheduler" "$WORK/n1.log")"
 leader
 sleep 10
 second="$(generate_when_ready)" || die "no text after the leader restarted"
 grep -q "goes in .* pieces" "$WORK/n0.log" || die "the leader did not send the prompt in pieces"
-[ "$(grep -c "joined scheduler" "$WORK/n1.log")" -ge 2 ] || die "the worker did not register again"
+[ "$(grep -c "joined scheduler" "$WORK/n1.log")" -gt "$joins" ] || die "the worker did not register again"
 [ "$first" = "$second" ] || die "the text changed after the restart: '$first' / '$second'"
 
 echo "== the head on the leader"

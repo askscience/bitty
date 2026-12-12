@@ -11,7 +11,7 @@ use bitty_inference::{StageExecutor, STAGE_BACKEND_ID};
 use bitty_protocol::endpoint::normalize_endpoint;
 use bitty_protocol::iroh_transport::{
     self, IrohFrame, BITTY_SCHEDULER_ALPN, BITTY_WORKER_ALPN, DEFAULT_FRAME_LIMIT,
-    SCHEDULER_CLUSTER_STATUS, SCHEDULER_GENERATE, SCHEDULER_HEARTBEAT, SCHEDULER_REGISTER_WORKER,
+    SCHEDULER_CLUSTER_STATUS, SCHEDULER_GENERATE, SCHEDULER_GENERATE_STREAM, SCHEDULER_HEARTBEAT, SCHEDULER_REGISTER_WORKER,
     WORKER_APPLY_TOPOLOGY, WORKER_AWAIT_CHAIN_RESULT, WORKER_CLEANUP, WORKER_FINAL_LOGITS,
     WORKER_FORWARD_ACTIVATION, WORKER_FORWARD_CHAIN, WORKER_LOAD_SHARD, WORKER_SAMPLE_TOKEN,
 };
@@ -195,6 +195,9 @@ struct GenerateOptions {
     /// How the hidden states go between the workers: q8, q4, f16, or empty for the leader's
     /// default.
     wire: String,
+    /// A conversation the leader keeps: the prompt is its next message, and the workers go on
+    /// from where they stopped. Empty for a request on its own.
+    conversation: String,
     /// Token of the cluster, for a scheduler reached over plain TCP.
     cluster_token: Option<String>,
 }
@@ -657,32 +660,15 @@ async fn run_model(config: RunConfig) -> Result<(), Box<dyn std::error::Error>> 
             println!("using cluster: {node}");
         }
         if prompt.is_empty() {
-            println!("Bitty cluster chat: {}. Type /exit to quit.", model.id());
-            loop {
-                print!("> ");
-                io::stdout().flush()?;
-                let mut line = String::new();
-                if io::stdin().read_line(&mut line)? == 0 {
-                    break;
-                }
-                let line = line.trim();
-                if line == "/exit" || line == "/quit" {
-                    break;
-                }
-                if line.is_empty() {
-                    continue;
-                }
-                run_generate(GenerateConfig {
-                    node: node.clone(),
-                    prompt: line.into(),
-                    max_tokens: config.max_tokens,
-                    temperature: config.temperature.clone(),
-                    options: config.options.clone(),
-                    data_dir: config.data_dir.clone(),
-                })
-                .await?;
-            }
-            return Ok(());
+            return cluster_chat(
+                &format!("Bitty cluster chat: {}.", model.id()),
+                node,
+                config.max_tokens,
+                config.temperature,
+                config.options,
+                config.data_dir,
+            )
+            .await;
         }
         return run_generate(GenerateConfig {
             node,
@@ -2004,31 +1990,38 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
             target.endpoint_addr,
             target.token.unwrap_or_default(),
         );
-        let response: GenerateResponse = client
-            .request(
-                SCHEDULER_GENERATE,
-                &GenerateRequest {
-                    request_id: request_id(),
-                    prompt_tokens: Vec::new(),
-                    prompt: config.prompt,
-                    max_new_tokens: config.max_tokens,
-                    temperature: config.temperature.parse().unwrap_or(0.0),
-                    top_k: config.options.top_k,
-                    top_p: config.options.top_p.parse().unwrap_or(0.0),
-                    seed: config.options.seed,
-                    raw: config.options.raw,
-                    thinking: config.options.thinking,
-                    draft_tokens: config.options.draft_tokens,
-                    pipeline: config.options.pipeline,
-                    wire: config.options.wire.clone(),
-                },
-            )
-            .await?;
-        for token in response.tokens {
-            print!("{}", token.text);
-            if token.finished {
-                println!();
+        let request = GenerateRequest {
+            request_id: request_id(),
+            prompt_tokens: Vec::new(),
+            prompt: config.prompt,
+            max_new_tokens: config.max_tokens,
+            temperature: config.temperature.parse().unwrap_or(0.0),
+            top_k: config.options.top_k,
+            top_p: config.options.top_p.parse().unwrap_or(0.0),
+            seed: config.options.seed,
+            raw: config.options.raw,
+            thinking: config.options.thinking,
+            draft_tokens: config.options.draft_tokens,
+            pipeline: config.options.pipeline,
+            wire: config.options.wire.clone(),
+            conversation: config.options.conversation.clone(),
+        };
+        let show = |response: GenerateResponse| {
+            for token in response.tokens {
+                print!("{}", token.text);
+                if token.finished {
+                    println!();
+                }
             }
+            let _ = io::stdout().flush();
+        };
+        // the text as it is written; a leader from before that answers with all of it at the end
+        if !client
+            .request_stream(SCHEDULER_GENERATE_STREAM, &request, show)
+            .await?
+        {
+            let response: GenerateResponse = client.request(SCHEDULER_GENERATE, &request).await?;
+            show(response);
         }
         return Ok(());
     }
@@ -2050,6 +2043,7 @@ async fn run_generate(config: GenerateConfig) -> Result<(), Box<dyn std::error::
                 draft_tokens: config.options.draft_tokens,
                 pipeline: config.options.pipeline,
                 wire: config.options.wire.clone(),
+                conversation: config.options.conversation.clone(),
             },
             config.options.cluster_token.as_deref().unwrap_or_default(),
         ))
@@ -2097,7 +2091,31 @@ async fn run_chat(config: ChatConfig) -> Result<(), Box<dyn std::error::Error>> 
         .await;
     }
 
-    println!("Bitty chat. Type /exit to quit.");
+    cluster_chat(
+        "Bitty chat.",
+        node,
+        config.max_tokens,
+        config.temperature,
+        GenerateOptions::default(),
+        config.data_dir,
+    )
+    .await
+}
+
+/// Talks with the cluster a message at a time. `/memory on` makes the leader keep the
+/// conversation, so each message goes on from the ones before; it is off by default.
+async fn cluster_chat(
+    title: &str,
+    node: String,
+    max_tokens: u32,
+    temperature: String,
+    options: GenerateOptions,
+    data_dir: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("{title} Type /exit to quit, /memory on to keep the conversation, /help for more.");
+    // with the memory on, the leader keeps the conversation under this name
+    let mut conversation: Option<String> = None;
+    let new_conversation = || format!("chat-{}", request_id());
     loop {
         print!("> ");
         io::stdout().flush()?;
@@ -2112,13 +2130,53 @@ async fn run_chat(config: ChatConfig) -> Result<(), Box<dyn std::error::Error>> 
         if prompt.is_empty() {
             continue;
         }
+        match prompt {
+            "/memory on" => {
+                if conversation.is_none() {
+                    conversation = Some(new_conversation());
+                }
+                println!("Memory on: each message goes on from the ones before.");
+                continue;
+            }
+            "/memory off" => {
+                conversation = None;
+                println!("Memory off: each message is a question on its own.");
+                continue;
+            }
+            "/memory" => {
+                println!(
+                    "Memory {}.",
+                    if conversation.is_some() { "on" } else { "off" }
+                );
+                continue;
+            }
+            "/clear" => {
+                if conversation.is_some() {
+                    conversation = Some(new_conversation());
+                }
+                println!("The conversation starts again.");
+                continue;
+            }
+            "/help" | "/?" => {
+                println!("/memory on    keep the conversation: each message goes on from the ones before");
+                println!("/memory off   each message is a question on its own (the default)");
+                println!("/memory       says whether the memory is on");
+                println!("/clear        starts the conversation again");
+                println!("/exit         quits");
+                continue;
+            }
+            _ => {}
+        }
         run_generate(GenerateConfig {
             node: node.clone(),
             prompt: prompt.into(),
-            max_tokens: config.max_tokens,
-            temperature: config.temperature.clone(),
-            options: GenerateOptions::default(),
-            data_dir: config.data_dir.clone(),
+            max_tokens,
+            temperature: temperature.clone(),
+            options: GenerateOptions {
+                conversation: conversation.clone().unwrap_or_default(),
+                ..options.clone()
+            },
+            data_dir: data_dir.clone(),
         })
         .await?;
     }
@@ -2391,6 +2449,9 @@ fn parse_generate(args: &mut impl Iterator<Item = String>) -> Result<GenerateCon
             "--no-draft" => config.options.draft_tokens = -1,
             "--pipeline" => config.options.pipeline = true,
             "--wire" => config.options.wire = parse_wire(args)?,
+            "--conversation" => {
+                config.options.conversation = required_next(args, "--conversation")?
+            }
             "--cluster-token" => {
                 config.options.cluster_token = Some(required_next(args, "--cluster-token")?)
             }
@@ -3059,6 +3120,9 @@ async fn answer_scheduler_request(
     if !constant_time_eq(frame.token.as_bytes(), cluster_token.as_bytes()) {
         return Err("invalid cluster token".into());
     }
+    if frame.op == SCHEDULER_GENERATE_STREAM {
+        return stream_generate(frame, send, remote_id, coordinator, &cluster_token).await;
+    }
     let response = match handle_scheduler_frame(frame, remote_id, coordinator, &cluster_token).await
     {
         Ok(response) => response,
@@ -3069,6 +3133,62 @@ async fn answer_scheduler_request(
         .map_err(|err| err.to_string())?;
     send.finish().map_err(|err| err.to_string())?;
     // the answer is on its way; how the caller ends the stream is not an error
+    let _ = send.stopped().await;
+    Ok(())
+}
+
+/// Answers a generate request one frame per token, as the ring writes them, so the caller shows
+/// the text while it is written.
+async fn stream_generate(
+    frame: IrohFrame,
+    mut send: iroh::endpoint::SendStream,
+    remote_id: EndpointId,
+    coordinator: NetworkCoordinator,
+    cluster_token: &str,
+) -> Result<(), String> {
+    let peer = remote_id.fmt_short().to_string();
+    let started = async {
+        let request: GenerateRequest = frame
+            .decode_message(SCHEDULER_GENERATE_STREAM)
+            .map_err(|err| err.to_string())?;
+        let response = coordinator
+            .generate(peer_request(request, cluster_token, &peer))
+            .await
+            .map_err(|status| status.message().to_string())?;
+        Ok::<_, String>(response.into_inner())
+    }
+    .await;
+    let mut stream = match started {
+        Ok(stream) => stream,
+        Err(err) => {
+            iroh_transport::write_frame(&mut send, &iroh_transport::error_frame(err))
+                .await
+                .map_err(|err| err.to_string())?;
+            send.finish().map_err(|err| err.to_string())?;
+            let _ = send.stopped().await;
+            return Ok(());
+        }
+    };
+    while let Some(token) = futures::StreamExt::next(&mut stream).await {
+        let frame = match token {
+            Ok(token) => IrohFrame::message(
+                SCHEDULER_GENERATE_STREAM,
+                "",
+                &GenerateResponse {
+                    tokens: vec![token],
+                },
+            ),
+            Err(status) => iroh_transport::error_frame(status.message()),
+        };
+        let failed = frame.op == iroh_transport::ERROR_OP;
+        iroh_transport::write_frame(&mut send, &frame)
+            .await
+            .map_err(|err| err.to_string())?;
+        if failed {
+            break;
+        }
+    }
+    send.finish().map_err(|err| err.to_string())?;
     let _ = send.stopped().await;
     Ok(())
 }
@@ -3285,6 +3405,57 @@ impl IrohSchedulerClient {
 }
 
 impl IrohSchedulerClient {
+    /// A request answered with several frames, each handed to `each` as it comes. `Ok(false)`
+    /// when the leader does not know the request: it answers the old way only.
+    async fn request_stream<M, R>(
+        &self,
+        op: u8,
+        message: &M,
+        mut each: impl FnMut(R),
+    ) -> Result<bool, iroh_transport::IrohTransportError>
+    where
+        M: prost::Message,
+        R: prost::Message + Default,
+    {
+        let frame = IrohFrame::message(op, self.token.clone(), message);
+        let kept = self.connection.lock().await.clone();
+        let open = match &kept {
+            Some(connection) => connection.open_bi().await.ok(),
+            None => None,
+        };
+        let (mut send, mut recv) = match open {
+            Some(streams) => streams,
+            None => {
+                let connection = self
+                    .endpoint
+                    .connect(self.remote.clone(), BITTY_SCHEDULER_ALPN)
+                    .await?;
+                let streams = connection.open_bi().await?;
+                *self.connection.lock().await = Some(connection);
+                streams
+            }
+        };
+        iroh_transport::write_frame(&mut send, &frame).await?;
+        send.finish()
+            .map_err(|err| iroh_transport::IrohTransportError::Remote(err.to_string()))?;
+        let mut first = true;
+        loop {
+            match iroh_transport::read_next_frame(&mut recv, DEFAULT_FRAME_LIMIT).await {
+                Ok(Some(frame)) => {
+                    each(frame.decode_message(op)?);
+                    first = false;
+                }
+                Ok(None) => return Ok(true),
+                Err(iroh_transport::IrohTransportError::Remote(message))
+                    if first && message.contains("unknown scheduler op") =>
+                {
+                    return Ok(false)
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// The next request opens a new connection.
     fn forget_connection(&mut self) {
         // said aloud, so the leader does not keep the connection until it times out
@@ -4139,7 +4310,8 @@ fn print_help() {
     println!("  bitty node --join 'iroh://INVITE' --model PATH");
     println!("  bitty node --no-iroh --join HOST:PORT --model PATH");
     println!("  bitty generate --prompt TEXT [--node TARGET] [--max-tokens N] [--temperature T]");
-    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|q3|q2|f16] [--cluster-token TOKEN]");
+    println!("                 [--top-k K] [--top-p P] [--seed N] [--think] [--raw] [--draft N] [--pipeline] [--wire q8|q4|q3|q2|f16]");
+    println!("                 [--conversation NAME] [--cluster-token TOKEN]");
     println!("  bitty chat [MODEL] [--prompt TEXT] [--node TARGET]");
     println!("  bitty status [--node TARGET]");
     println!(

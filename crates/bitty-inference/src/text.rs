@@ -70,6 +70,27 @@ impl TextCodec {
         process.tokenize(&prompt, true)
     }
 
+    /// What the chat template writes after an answer of the assistant to open the next turn
+    /// with `message` from the user, ready for the assistant to answer again: the end of the
+    /// answer, the user's turn and the start of the assistant's.
+    pub fn next_turn_tokens(
+        &self,
+        message: &str,
+        thinking: bool,
+    ) -> Result<Vec<u32>, StageProcessError> {
+        const MARK: &str = "\u{2063}bitty-answer\u{2063}";
+        let mut process = self.process();
+        let text = process.chat_prompt(
+            &[("user", "\u{2063}"), ("assistant", MARK), ("user", message)],
+            thinking,
+        )?;
+        let after = text
+            .find(MARK)
+            .map(|at| at + MARK.len())
+            .ok_or(StageProcessError::BadReply)?;
+        process.tokenize(&text[after..], false)
+    }
+
     /// Whether the token ends the answer.
     pub fn is_end(&self, token: u32) -> bool {
         self.end_tokens.contains(&token)

@@ -141,6 +141,10 @@ message GenerateRequest {
   // How the hidden states go between the workers: "q8", "q4", "f16", or empty for the
   // leader's default (BITTY_WIRE).
   string wire = 13;
+  // A conversation the leader keeps: the prompt is the next message of it, after what was
+  // said before, and the workers go on from where they stopped instead of reading it all
+  // again. Empty for a request on its own.
+  string conversation = 14;
 }
 
 message GenerateResponse {
