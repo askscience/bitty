@@ -299,11 +299,22 @@ there as guesses. When neither is found but the model was copying a moment ago,
 it looks for the last token alone a few places around where the copy had
 reached, and goes on from there: a model that corrects a text changes a word and
 copies on right after it. If the request has nothing, it looks in the answers the ring
-gave before: the last three tokens are looked up in an index of them, and the
-continuation with the most weight is sent. The answers are kept as token ids in
-`guesses/` in the data directory of the leader, about 4 MB for a million tokens
-(`BITTY_GUESS_HISTORY_TOKENS` sets the limit), one file per model file and
-vocabulary size.
+gave before: it finds the longest run of tokens, from three up to 31, that ends
+the text and appears there, and sends the continuation with the most weight
+among the places of that run. Each answer is kept with the last 16 tokens of its
+prompt, so the same question asked again guesses its answer from the first
+token. The answers are kept as token ids in `guesses/` in the data directory of
+the leader, about 4 MB for a million tokens (`BITTY_GUESS_HISTORY_TOKENS` sets
+the limit), one file per model file and vocabulary size.
+
+In memory the places where a guess can start are sorted by the tokens that
+follow them (a suffix array), four bytes a token beside the token itself: about
+9 MB for a million tokens and 80 MB for ten million, where an index of every run
+of three took about 120 bytes a token. A run is found by halves in the sorted
+places, in a few microseconds. The answers added since the last sort have a small
+index of their own; once they are a thirty-second of the history, every place is
+sorted again on another thread (0.2 s for a million tokens, 2.5 s for ten
+million on the leader), and requests never wait for it.
 
 Every answer has a score: the tokens its guesses saved, and one point each time
 the same answer is given again, which is kept once and not copied. A place in an

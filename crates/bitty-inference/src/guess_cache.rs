@@ -23,7 +23,7 @@ const LONGEST_MATCH: usize = 3;
 const SHORTEST_MATCH: usize = 2;
 /// Tokens kept in the history unless `BITTY_GUESS_HISTORY_TOKENS` says otherwise: about 4 MB.
 const DEFAULT_HISTORY_TOKENS: usize = 1 << 20;
-/// Places remembered for each run of three tokens: the most recent ones.
+/// Places remembered for each run of three tokens of the recent answers: the most recent ones.
 const PLACES_PER_KEY: usize = 8;
 /// Marks the boundary between two answers in the history: no guess runs across it.
 const BOUNDARY: u32 = u32::MAX;
@@ -151,8 +151,13 @@ impl TextLookup {
     }
 }
 
-/// The answers the ring gave before, as token ids, with an index of where each run of three
-/// tokens appears.
+/// The answers the ring gave before, as token ids, and the places where a guess can start,
+/// sorted by the tokens that follow each one (a suffix array): a guess comes from the longest
+/// run of tokens that ends the text and was seen before, not only from its last three tokens.
+///
+/// The sorted places cost four bytes a token beside the token itself. The answers added since
+/// they were last sorted have a small index of their own, until the places are sorted again,
+/// off the request when the history is large.
 ///
 /// Every answer has a score: the tokens it saved, each time its guesses were kept, and one for
 /// each time the same answer was given again. Past the limit the history keeps the answers that
@@ -161,7 +166,19 @@ impl TextLookup {
 #[derive(Debug)]
 pub struct GuessHistory {
     tokens: Vec<u32>,
-    index: HashMap<[u32; 3], Vec<u32>>,
+    /// The places before `sorted_end` with at least one token to guess after three, in the
+    /// order of the tokens that follow them, up to [`HISTORY_RUN`] and never past a boundary;
+    /// equal runs by place.
+    sorted: Vec<u32>,
+    sorted_end: usize,
+    /// Where each run of three tokens appears from `recent_start` on: the answers added since
+    /// the places were sorted.
+    recent: HashMap<[u32; 3], Vec<u32>>,
+    recent_start: usize,
+    /// The places being sorted on another thread, for the tokens before `end`.
+    sorting: Option<Sorting>,
+    /// Changes when old answers are dropped: places sorted before do not hold any more.
+    generation: u64,
     /// One entry per answer, in the order of `tokens`.
     answers: Vec<KeptAnswer>,
     /// The answer with each content, to give a repeated one its score instead of a copy.
@@ -171,6 +188,13 @@ pub struct GuessHistory {
     file: Option<PathBuf>,
     /// Answers added since the history was last written to its file.
     unsaved: usize,
+}
+
+#[derive(Debug)]
+struct Sorting {
+    generation: u64,
+    end: usize,
+    handle: std::thread::JoinHandle<Vec<u32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,12 +215,32 @@ pub struct HistoryGuess {
     pub answer: u64,
 }
 
+/// The longest run of tokens compared in the history: a match this long is as good as a
+/// longer one.
+const HISTORY_RUN: usize = 32;
+/// The end of the prompt kept before each answer: the end of the question and the turn
+/// markers, so that the same question guesses its answer from the first token.
+const LEAD_TOKENS: usize = 16;
+/// A history this small sorts its places at once; a larger one on another thread.
+const SORT_IN_PLACE: usize = 1 << 18;
+/// The answers added since the last sort are sorted with the rest once they are this share of
+/// the history (or [`RECENT_AT_LEAST`] tokens): their index costs far more than sorted places.
+const RECENT_SHARE: usize = 32;
+const RECENT_AT_LEAST: usize = 1 << 14;
+/// Places weighed for one guess at most: a common run of three is in thousands of places.
+const PLACES_WEIGHED: usize = 256;
+
 impl GuessHistory {
     /// An empty history of at most `limit` tokens, kept only in memory.
     pub fn new(limit: usize) -> Self {
         Self {
             tokens: Vec::new(),
-            index: HashMap::new(),
+            sorted: Vec::new(),
+            sorted_end: 0,
+            recent: HashMap::new(),
+            recent_start: 0,
+            sorting: None,
+            generation: 0,
             answers: Vec::new(),
             by_content: HashMap::new(),
             next_id: 0,
@@ -219,7 +263,7 @@ impl GuessHistory {
             history.tokens = tokens;
             history.rebuild_answers(&scores);
             history.trim();
-            history.reindex();
+            history.sort_now();
         }
         history.file = Some(file);
         history
@@ -234,14 +278,16 @@ impl GuessHistory {
         self.tokens.is_empty()
     }
 
-    /// Adds an answer: `lead` is the end of the prompt it answered (the turn markers of the
-    /// chat template), so that its first tokens can be guessed too; `answer` is what the
-    /// model wrote. An answer that is already there gets a point instead of a copy.
+    /// Adds an answer: `lead` is the end of the prompt it answered (the end of the question
+    /// and the turn markers of the chat template), so that its first tokens can be guessed
+    /// too; `answer` is what the model wrote. An answer that is already there gets a point
+    /// instead of a copy.
     pub fn add(&mut self, lead: &[u32], answer: &[u32]) {
+        self.collect_sorting();
         if answer.is_empty() {
             return;
         }
-        let lead = &lead[lead.len().saturating_sub(LONGEST_MATCH)..];
+        let lead = &lead[lead.len().saturating_sub(LEAD_TOKENS)..];
         let content: Vec<u32> = lead
             .iter()
             .chain(answer)
@@ -270,47 +316,76 @@ impl GuessHistory {
             score: 0.0,
         });
         self.by_content.insert(hash, id);
+        self.unsaved += 1;
         if self.tokens.len() > self.limit {
             self.trim();
-            self.reindex();
         } else {
-            self.index_from(start);
+            self.index_recent(start);
         }
-        self.unsaved += 1;
+        let unsorted = self.tokens.len() - self.sorted_end;
+        if self.sorting.is_none()
+            && unsorted >= RECENT_AT_LEAST.max(self.tokens.len() / RECENT_SHARE)
+        {
+            self.start_sorting();
+        }
     }
 
-    /// Up to `count` tokens that followed the last three tokens of `text` in earlier answers.
+    /// Up to `count` tokens that followed the end of `text` in earlier answers.
     pub fn propose(&self, text: &[u32], count: usize) -> Option<Vec<u32>> {
         self.propose_from(text, count).map(|guess| guess.tokens)
     }
 
-    /// [`GuessHistory::propose`] with the answer the guess comes from. Of the places where the
-    /// last three tokens appear, the continuation with the most weight wins, each place
+    /// [`GuessHistory::propose`] with the answer the guess comes from. The guess follows the
+    /// longest run of at least three tokens that ends `text` and appears in the history; of
+    /// the places where it appears, the continuation with the most weight wins, each place
     /// weighing one and the score of its answer; among equals, the most recent.
     pub fn propose_from(&self, text: &[u32], count: usize) -> Option<HistoryGuess> {
-        if count == 0 || text.len() < LONGEST_MATCH {
+        if count == 0 || text.len() < LONGEST_MATCH || text[text.len() - LONGEST_MATCH..].contains(&BOUNDARY) {
             return None;
         }
-        let key: [u32; 3] = text[text.len() - LONGEST_MATCH..].try_into().ok()?;
-        let places = self.index.get(&key)?;
-        // the weight of each first token, and the most recent place for each
-        let mut votes: HashMap<u32, (f32, usize)> = HashMap::new();
-        for (order, place) in places.iter().enumerate() {
-            let next = *place as usize + LONGEST_MATCH;
-            let Some(&token) = self.tokens.get(next).filter(|token| **token != BOUNDARY) else {
-                continue;
-            };
-            let weight = 1.0 + self.answers[self.answer_at(*place as usize)].score;
-            let entry = votes.entry(token).or_insert((0.0, order));
-            entry.0 += weight;
-            entry.1 = order;
+        // the longest run in the sorted places, and where it is
+        let (sorted_run, range) = self.longest_sorted(text);
+        // the places of the recent answers, with the length of their run
+        let recent = self.recent_matches(text);
+        let longest = recent
+            .iter()
+            .map(|(_, length)| *length)
+            .max()
+            .unwrap_or(0)
+            .max(sorted_run);
+        if longest == 0 {
+            return None;
         }
-        let (_, (_, order)) = votes.into_iter().max_by(|a, b| {
+        // where the guess would start, for every place with the longest run
+        let mut follows: Vec<usize> = Vec::new();
+        if sorted_run == longest {
+            let places = &self.sorted[range];
+            let step = places.len().div_ceil(PLACES_WEIGHED).max(1);
+            follows.extend(places.iter().step_by(step).map(|place| *place as usize + longest));
+        }
+        follows.extend(
+            recent
+                .iter()
+                .filter(|(_, length)| *length >= longest)
+                .map(|(next, _)| *next),
+        );
+        // the weight of each first token, and its most recent place
+        let mut votes: HashMap<u32, (f32, usize)> = HashMap::new();
+        for next in follows {
+            let token = self.tokens[next];
+            if token == BOUNDARY {
+                continue;
+            }
+            let weight = 1.0 + self.answers[self.answer_at(next)].score;
+            let entry = votes.entry(token).or_insert((0.0, next));
+            entry.0 += weight;
+            entry.1 = entry.1.max(next);
+        }
+        let (_, (_, from)) = votes.into_iter().max_by(|a, b| {
             (a.1 .0, a.1 .1)
                 .partial_cmp(&(b.1 .0, b.1 .1))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })?;
-        let from = places[order] as usize + LONGEST_MATCH;
         let tokens: Vec<u32> = self.tokens[from..]
             .iter()
             .take(count)
@@ -324,12 +399,47 @@ impl GuessHistory {
     /// Counts `kept` tokens that the guesses of `answer` saved. An answer dropped since does
     /// not count.
     pub fn credit(&mut self, answer: u64, kept: usize) {
+        self.collect_sorting();
         if kept == 0 {
             return;
         }
         if let Some(position) = self.position_of(answer) {
             self.answers[position].score += kept as f32;
             self.unsaved += 1;
+        }
+    }
+
+    /// The bytes the history holds in memory, about: the tokens, the sorted places, the index
+    /// of the recent answers and the answers.
+    pub fn held_bytes(&self) -> usize {
+        let recent: usize = self
+            .recent
+            .values()
+            .map(|places| places.capacity() * 4 + 24 + 12 + 8)
+            .sum();
+        self.tokens.capacity() * 4
+            + self.sorted.capacity() * 4
+            + recent
+            + self.answers.capacity() * std::mem::size_of::<KeptAnswer>()
+            + self.by_content.capacity() * 24
+    }
+
+    /// Sorts every place now, the answers added last too: for measurements and tests.
+    /// Requests never wait for a sort.
+    pub fn sort_all(&mut self) {
+        self.finish_sorting();
+        self.sort_now();
+    }
+
+    /// Waits for the places being sorted on another thread, if any: for measurements and
+    /// tests. Requests never wait for them.
+    pub fn finish_sorting(&mut self) {
+        if let Some(sorting) = self.sorting.take() {
+            let generation = sorting.generation;
+            let end = sorting.end;
+            if let Ok(sorted) = sorting.handle.join() {
+                self.take_sorted(generation, end, sorted);
+            }
         }
     }
 
@@ -346,6 +456,125 @@ impl GuessHistory {
         write_history(&file, &self.tokens, &scores)?;
         self.unsaved = 0;
         Ok(())
+    }
+
+    /// The longest run that ends `text` among the sorted places, of at least three tokens and
+    /// with a token after it, and the range of the places that start with it. A run found
+    /// means every shorter end of it is found too, so the length is searched by halves.
+    fn longest_sorted(&self, text: &[u32]) -> (usize, std::ops::Range<usize>) {
+        let most = (HISTORY_RUN - 1).min(text.len());
+        let mut found = (0, 0..0);
+        let (mut low, mut high) = (LONGEST_MATCH, most);
+        while low <= high {
+            let length = (low + high) / 2;
+            let range = self.sorted_range(&text[text.len() - length..]);
+            // the places with nothing after the run come first in the range
+            let followed = range.end > range.start
+                && run_at(&self.tokens, self.sorted[range.end - 1] as usize).len() > length;
+            if followed {
+                let start = self.sorted[range.clone()]
+                    .partition_point(|place| run_at(&self.tokens, *place as usize).len() <= length);
+                found = (length, range.start + start..range.end);
+                low = length + 1;
+            } else {
+                high = length - 1;
+            }
+        }
+        found
+    }
+
+    /// The sorted places that start with `pattern`.
+    fn sorted_range(&self, pattern: &[u32]) -> std::ops::Range<usize> {
+        use std::cmp::Ordering;
+        let order = |place: &u32| {
+            let run = run_at(&self.tokens, *place as usize);
+            let shared = run.len().min(pattern.len());
+            match run[..shared].cmp(&pattern[..shared]) {
+                Ordering::Equal if run.len() < pattern.len() => Ordering::Less,
+                Ordering::Equal => Ordering::Equal,
+                other => other,
+            }
+        };
+        let start = self.sorted.partition_point(|place| order(place) == Ordering::Less);
+        let end = self.sorted.partition_point(|place| order(place) != Ordering::Greater);
+        start..end
+    }
+
+    /// The places of the recent answers that the end of `text` leads to, each with the length
+    /// of the run before it.
+    fn recent_matches(&self, text: &[u32]) -> Vec<(usize, usize)> {
+        let key: [u32; 3] = match text[text.len() - LONGEST_MATCH..].try_into() {
+            Ok(key) => key,
+            Err(_) => return Vec::new(),
+        };
+        let Some(places) = self.recent.get(&key) else {
+            return Vec::new();
+        };
+        places
+            .iter()
+            .map(|place| {
+                let place = *place as usize;
+                let mut length = LONGEST_MATCH;
+                while length < HISTORY_RUN - 1
+                    && length < text.len()
+                    && place + LONGEST_MATCH > length
+                    && self.tokens[place + LONGEST_MATCH - length - 1]
+                        == text[text.len() - length - 1]
+                {
+                    length += 1;
+                }
+                (place + LONGEST_MATCH, length)
+            })
+            .collect()
+    }
+
+    /// Sorts every place now, on this thread.
+    fn sort_now(&mut self) {
+        self.sorting = None;
+        let end = self.tokens.len();
+        let sorted = sort_places(&self.tokens, end);
+        let generation = self.generation;
+        self.take_sorted(generation, end, sorted);
+    }
+
+    /// Sorts every place, on another thread when the history is large.
+    fn start_sorting(&mut self) {
+        let end = self.tokens.len();
+        if end <= SORT_IN_PLACE {
+            self.sort_now();
+            return;
+        }
+        let tokens = self.tokens.clone();
+        let handle = std::thread::spawn(move || sort_places(&tokens, end));
+        self.sorting = Some(Sorting {
+            generation: self.generation,
+            end,
+            handle,
+        });
+    }
+
+    /// Takes the places sorted on another thread when they are ready.
+    fn collect_sorting(&mut self) {
+        if self
+            .sorting
+            .as_ref()
+            .is_some_and(|sorting| sorting.handle.is_finished())
+        {
+            self.finish_sorting();
+        }
+    }
+
+    /// The places sorted for the tokens before `end`, unless old answers were dropped since:
+    /// the answers after `end` keep an index of their own.
+    fn take_sorted(&mut self, generation: u64, end: usize, sorted: Vec<u32>) {
+        if generation != self.generation {
+            return;
+        }
+        self.sorted = sorted;
+        self.sorted_end = end;
+        self.recent = HashMap::new();
+        self.recent_start = end;
+        self.index_recent(end);
     }
 
     /// The answer that holds the token at `place`.
@@ -404,7 +633,8 @@ impl GuessHistory {
     }
 
     /// Past the limit: halves every score, then keeps the answers that served most, the
-    /// newest first among equals, down to half the limit, in their order.
+    /// newest first among equals, down to half the limit, in their order. The places are
+    /// sorted again; until then only the answers added after count.
     fn trim(&mut self) {
         if self.tokens.len() <= self.limit {
             return;
@@ -447,22 +677,27 @@ impl GuessHistory {
         self.tokens = tokens;
         self.answers = answers;
         self.rehash();
+        self.generation += 1;
+        self.sorting = None;
+        self.sorted = Vec::new();
+        self.sorted_end = 0;
+        self.recent = HashMap::new();
+        self.recent_start = self.tokens.len();
+        self.start_sorting();
     }
 
-    fn reindex(&mut self) {
-        self.index.clear();
-        self.index_from(0);
-    }
-
-    fn index_from(&mut self, start: usize) {
-        let first = start.saturating_sub(LONGEST_MATCH - 1);
+    /// Indexes the runs of three tokens from `start` on, for the answers not sorted yet.
+    fn index_recent(&mut self, start: usize) {
+        let first = start
+            .saturating_sub(LONGEST_MATCH - 1)
+            .max(self.recent_start);
         for place in first..self.tokens.len().saturating_sub(LONGEST_MATCH - 1) {
             let window = &self.tokens[place..place + LONGEST_MATCH];
             if window.contains(&BOUNDARY) {
                 continue;
             }
             let key: [u32; 3] = window.try_into().expect("three tokens");
-            let places = self.index.entry(key).or_default();
+            let places = self.recent.entry(key).or_default();
             if places.last() == Some(&(place as u32)) {
                 continue;
             }
@@ -472,6 +707,63 @@ impl GuessHistory {
             }
         }
     }
+}
+
+/// The tokens from `place` on that the sorted places are ordered by: at most [`HISTORY_RUN`],
+/// never past the end of the answer.
+fn run_at(tokens: &[u32], place: usize) -> &[u32] {
+    let rest = &tokens[place..tokens.len().min(place + HISTORY_RUN)];
+    let end = rest
+        .iter()
+        .position(|token| *token == BOUNDARY)
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Every place before `end` with three tokens and one more to guess after them, in the order
+/// of the tokens that follow it; equal runs by place.
+///
+/// The first three tokens of each place are packed in one number and sorted next to it, which
+/// keeps the sort in the cache; only places that share them are compared further, in the
+/// tokens. A vocabulary too large to pack compares in the tokens from the start.
+fn sort_places(tokens: &[u32], end: usize) -> Vec<u32> {
+    const BITS: u32 = 21;
+    let tokens = &tokens[..end];
+    let places = (0..end.saturating_sub(LONGEST_MATCH))
+        .filter(|place| !tokens[*place..*place + LONGEST_MATCH + 1].contains(&BOUNDARY));
+    let after_three = |a: u32, b: u32| {
+        run_at(tokens, a as usize + LONGEST_MATCH)
+            .cmp(run_at(tokens, b as usize + LONGEST_MATCH))
+            .then(a.cmp(&b))
+    };
+    if tokens.iter().any(|token| *token != BOUNDARY && *token >= 1 << BITS) {
+        let mut places: Vec<u32> = places.map(|place| place as u32).collect();
+        places.sort_unstable_by(|a, b| {
+            run_at(tokens, *a as usize)
+                .cmp(run_at(tokens, *b as usize))
+                .then(a.cmp(b))
+        });
+        return places;
+    }
+    let mut keyed: Vec<(u64, u32)> = places
+        .map(|place| {
+            let key = (tokens[place] as u64) << (2 * BITS)
+                | (tokens[place + 1] as u64) << BITS
+                | tokens[place + 2] as u64;
+            (key, place as u32)
+        })
+        .collect();
+    keyed.sort_unstable();
+    let mut start = 0;
+    while start < keyed.len() {
+        let key = keyed[start].0;
+        let end = start + keyed[start..].partition_point(|(other, _)| *other == key);
+        if end - start > 1 {
+            keyed[start..end].sort_unstable_by(|a, b| after_three(a.1, b.1));
+        }
+        start = end;
+    }
+    keyed.into_iter().map(|(_, place)| place).collect()
 }
 
 fn content_hash(tokens: &[u32]) -> u64 {
@@ -950,7 +1242,45 @@ mod tests {
         // no guess runs past the end of an answer
         assert_eq!(history.propose(&[11, 12, 13], 4), None);
         history.add(&lead, &[20, 21]);
-        assert_eq!(history.len(), 4 + 3 + 1 + 2 + 3 + 1);
+        assert_eq!(history.len(), 5 + 4 + 1 + 3 + 2 + 1);
+    }
+
+    #[test]
+    fn the_longest_run_seen_before_wins_over_more_places() {
+        let mut history = GuessHistory::new(1000);
+        // the same question asked again gets its own answer, not the most common one
+        history.add(&[7, 8, 9, 100, 101, 102], &[1, 2, 3]);
+        for question in 0..5u32 {
+            history.add(&[50 + question, 60, 100, 101, 102], &[4, 5, 6]);
+        }
+        assert_eq!(history.propose(&[100, 101, 102], 2), Some(vec![4, 5]));
+        assert_eq!(history.propose(&[3, 7, 8, 9, 100, 101, 102], 2), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_large_history_sorts_its_places_on_another_thread() {
+        let mut history = GuessHistory::new(1 << 22);
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as u32 % 5000
+        };
+        let mut answers = Vec::new();
+        while history.len() < SORT_IN_PLACE * 2 {
+            let answer: Vec<u32> = (0..200).map(|_| next()).collect();
+            history.add(&[], &answer);
+            answers.push(answer);
+        }
+        // the answers added while the places are sorted are found too
+        let late: Vec<u32> = (0..200).map(|_| 6000 + next()).collect();
+        history.add(&[], &late);
+        assert_eq!(history.propose(&late[..20], 3), Some(late[20..23].to_vec()));
+        history.finish_sorting();
+        assert!(history.sorted_end > SORT_IN_PLACE);
+        for answer in answers.iter().step_by(97) {
+            assert_eq!(history.propose(&answer[..30], 4), Some(answer[30..34].to_vec()));
+        }
+        assert_eq!(history.propose(&late[..20], 3), Some(late[20..23].to_vec()));
     }
 
     #[test]
@@ -1196,9 +1526,18 @@ mod tests {
             for answer in &answers {
                 history.add(&[], answer);
             }
-            if let Some(guess) = history.propose(&text, 4) {
-                // key followed by the guess appears whole inside one answer
-                let key = &text[text.len() - 3..];
+            // the longest end of the text that some answer holds with a token after it
+            let holds = |run: &[u32]| answers.iter().any(|answer| {
+                answer.len() > run.len() && answer[..answer.len() - 1].windows(run.len()).any(|w| w == run)
+            });
+            let longest = (3..=text.len().min(HISTORY_RUN - 1))
+                .rev()
+                .find(|length| holds(&text[text.len() - length..]));
+            let guess = history.propose(&text, 4);
+            prop_assert_eq!(guess.is_some(), longest.is_some());
+            if let (Some(guess), Some(longest)) = (guess, longest) {
+                // that run followed by the guess appears whole inside one answer
+                let key = &text[text.len() - longest..];
                 let wanted: Vec<u32> = key.iter().chain(&guess).copied().collect();
                 prop_assert!(answers.iter().any(|answer| answer.windows(wanted.len()).any(|w| w == wanted.as_slice())));
             }
