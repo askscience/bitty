@@ -213,7 +213,14 @@ struct KeptAnswer {
 pub struct HistoryGuess {
     pub tokens: Vec<u32>,
     pub answer: u64,
+    /// The chance of each token given the ones before it: the share of the places of the run
+    /// that go on with it, less sure when the run is short or found in few places.
+    pub chances: Vec<f32>,
 }
+
+/// A place of an answer whose guesses were wrong in this request weighs this much less for
+/// each time, so the guesses move to another version of the answer.
+const MISS_FADE: f32 = 0.25;
 
 /// The longest run of tokens compared in the history: a match this long is as good as a
 /// longer one.
@@ -340,6 +347,18 @@ impl GuessHistory {
     /// the places where it appears, the continuation with the most weight wins, each place
     /// weighing one and the score of its answer; among equals, the most recent.
     pub fn propose_from(&self, text: &[u32], count: usize) -> Option<HistoryGuess> {
+        self.propose_avoiding(text, count, &HashMap::new())
+    }
+
+    /// [`GuessHistory::propose_from`] where each answer in `misses` weighs less for every time
+    /// its guesses were wrong in this request: when the model takes another way than an
+    /// earlier answer, the guesses follow another version that it matches.
+    pub fn propose_avoiding(
+        &self,
+        text: &[u32],
+        count: usize,
+        misses: &HashMap<u64, u32>,
+    ) -> Option<HistoryGuess> {
         if count == 0 || text.len() < LONGEST_MATCH || text[text.len() - LONGEST_MATCH..].contains(&BOUNDARY) {
             return None;
         }
@@ -369,14 +388,19 @@ impl GuessHistory {
                 .filter(|(_, length)| *length >= longest)
                 .map(|(next, _)| *next),
         );
-        // the weight of each first token, and its most recent place
+        // the weight of each place, then of each first token and its most recent place
+        let weighed: Vec<(usize, f32)> = follows
+            .into_iter()
+            .filter(|next| self.tokens[*next] != BOUNDARY)
+            .map(|next| {
+                let answer = &self.answers[self.answer_at(next)];
+                let missed = misses.get(&answer.id).copied().unwrap_or(0);
+                (next, (1.0 + answer.score) * MISS_FADE.powi(missed.min(16) as i32))
+            })
+            .collect();
         let mut votes: HashMap<u32, (f32, usize)> = HashMap::new();
-        for next in follows {
+        for &(next, weight) in &weighed {
             let token = self.tokens[next];
-            if token == BOUNDARY {
-                continue;
-            }
-            let weight = 1.0 + self.answers[self.answer_at(next)].score;
             let entry = votes.entry(token).or_insert((0.0, next));
             entry.0 += weight;
             entry.1 = entry.1.max(next);
@@ -393,7 +417,22 @@ impl GuessHistory {
             .copied()
             .collect();
         let answer = self.answers[self.answer_at(from)].id;
-        (!tokens.is_empty()).then_some(HistoryGuess { tokens, answer })
+        // each token: the weight of the places that go on with it, of the ones that agreed so
+        // far, with a doubt that a long run removes and that fades as they keep agreeing
+        let first_doubt = LONGEST_MATCH as f32 / longest as f32;
+        let mut agreeing = weighed;
+        let mut chances = Vec::with_capacity(tokens.len());
+        for (offset, token) in tokens.iter().enumerate() {
+            let before: f32 = agreeing.iter().map(|(_, weight)| weight).sum();
+            agreeing.retain(|(next, _)| self.tokens.get(next + offset) == Some(token));
+            let after: f32 = agreeing.iter().map(|(_, weight)| weight).sum();
+            chances.push(after / (before + first_doubt / (offset + 1) as f32));
+        }
+        (!tokens.is_empty()).then_some(HistoryGuess {
+            tokens,
+            answer,
+            chances,
+        })
     }
 
     /// Counts `kept` tokens that the guesses of `answer` saved. An answer dropped since does
@@ -512,8 +551,14 @@ impl GuessHistory {
         };
         places
             .iter()
+            .map(|place| *place as usize)
+            // a run with nothing after it is no guess
+            .filter(|place| {
+                self.tokens
+                    .get(place + LONGEST_MATCH)
+                    .is_some_and(|token| *token != BOUNDARY)
+            })
             .map(|place| {
-                let place = *place as usize;
                 let mut length = LONGEST_MATCH;
                 while length < HISTORY_RUN - 1
                     && length < text.len()
@@ -816,6 +861,9 @@ pub struct GuessTuning {
     /// The guesses of the MTP head: the tokens its probabilities promised, and the tokens kept.
     head_promised: f64,
     head_kept: f64,
+    /// The same for the guesses from earlier answers.
+    history_promised: f64,
+    history_kept: f64,
 }
 
 /// How the guesses of one request went: guesses right, and passes where one was wrong.
@@ -983,10 +1031,22 @@ impl GuessTuning {
     /// The chance that a guess of the MTP head is right, from the probability the head gave it
     /// and how far the head has been too sure or too shy on this ring.
     pub fn head_chance(&self, probability: f32) -> f64 {
-        // a few passes' worth of trust in the head before it has shown anything
-        const PRIOR: f64 = 4.0;
-        let scale = (self.head_kept + PRIOR) / (self.head_promised + PRIOR);
-        (f64::from(probability) * scale).clamp(0.0, 0.98)
+        calibrated(probability, self.head_kept, self.head_promised)
+    }
+
+    /// Counts a pass with guesses from earlier answers, as [`GuessTuning::record_head`].
+    pub fn record_history(&mut self, promised: f64, kept: usize) {
+        if promised <= 0.0 {
+            return;
+        }
+        self.history_promised = self.history_promised * CHANCE_FADE + promised;
+        self.history_kept = self.history_kept * CHANCE_FADE + kept as f64;
+    }
+
+    /// The chance that a guess from earlier answers is right, from the chance the history
+    /// gave it and how far the history has been too sure or too shy.
+    pub fn history_chance(&self, chance: f32) -> f64 {
+        calibrated(chance, self.history_kept, self.history_promised)
     }
 
     /// How many of the guesses a pass should carry, at most `limit`, when guess `i` is right
@@ -1023,12 +1083,23 @@ impl GuessTuning {
             })
             .collect();
         format!(
-            "ms per pass by guesses [{}], a guess is right {:.0}% of the time, the MTP head keeps {:.0}% of what it promises",
+            "ms per pass by guesses [{}], a guess is right {:.0}% of the time, the MTP head keeps {:.0}% of what it promises, earlier answers {:.0}%",
             times.join(", "),
             self.chance(RequestGuesses::default()) * 100.0,
-            (self.head_kept + 4.0) / (self.head_promised + 4.0) * 100.0
+            (self.head_kept + CALIBRATION_PRIOR) / (self.head_promised + CALIBRATION_PRIOR) * 100.0,
+            (self.history_kept + CALIBRATION_PRIOR) / (self.history_promised + CALIBRATION_PRIOR)
+                * 100.0
         )
     }
+}
+
+/// A few passes' worth of trust in a source of guesses before it has shown anything.
+const CALIBRATION_PRIOR: f64 = 4.0;
+
+/// `chance` scaled by how much of what a source promised it kept.
+fn calibrated(chance: f32, kept: f64, promised: f64) -> f64 {
+    let scale = (kept + CALIBRATION_PRIOR) / (promised + CALIBRATION_PRIOR);
+    (f64::from(chance) * scale).clamp(0.0, 0.98)
 }
 
 /// The name of the history file of a model: its file name and vocabulary size, since the
@@ -1255,6 +1326,39 @@ mod tests {
         }
         assert_eq!(history.propose(&[100, 101, 102], 2), Some(vec![4, 5]));
         assert_eq!(history.propose(&[3, 7, 8, 9, 100, 101, 102], 2), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn the_chances_fall_where_the_versions_of_an_answer_part() {
+        let mut history = GuessHistory::new(1000);
+        let lead = [100, 101, 102];
+        history.add(&lead, &[1, 2, 3, 4, 5]);
+        history.add(&lead, &[1, 2, 3, 9, 9]);
+        let guess = history.propose_from(&lead, 5).unwrap();
+        // both agree on three tokens, then only one goes on
+        assert_eq!(guess.tokens.len(), 5);
+        assert!(guess.chances[0] > 0.6 && guess.chances[1] > 0.75 && guess.chances[2] > 0.75);
+        assert!(guess.chances[3] < 0.5);
+        // a long run seen in one place is surer than a short one
+        let mut long = GuessHistory::new(1000);
+        let answer: Vec<u32> = (1..40).collect();
+        long.add(&[], &answer);
+        let short = long.propose_from(&answer[..3], 2).unwrap();
+        let far = long.propose_from(&answer[..25], 2).unwrap();
+        assert!(far.chances[0] > short.chances[0]);
+    }
+
+    #[test]
+    fn a_version_that_missed_gives_way_to_another() {
+        let mut history = GuessHistory::new(1000);
+        let lead = [100, 101, 102];
+        history.add(&lead, &[1, 2, 3]);
+        history.add(&lead, &[7, 8, 9]);
+        let first = history.propose_from(&lead, 2).unwrap();
+        assert_eq!(first.tokens, vec![7, 8]);
+        let misses = HashMap::from([(first.answer, 1)]);
+        let other = history.propose_avoiding(&lead, 2, &misses).unwrap();
+        assert_eq!(other.tokens, vec![1, 2]);
     }
 
     #[test]

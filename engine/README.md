@@ -325,6 +325,15 @@ what nobody used goes, and what served long ago gives way to what serves now. Th
 scores are saved with the answers; a file from before them opens with every
 score at 0.
 
+A guess from earlier answers comes with a chance for each token: the share of the
+places of the run that go on with it, less sure when the run is short or found
+in one place only. Where several versions of an answer part ways the chance
+falls, and the leader sends as many tokens as pay on the ring, from these
+chances scaled by how much of what the history promised it kept, as it does with
+the MTP head. When the guesses of an answer turn out wrong in a request, that
+answer weighs a quarter as much for the rest of the request, each time, so the
+guesses move to the version that the model is following.
+
 The guesses go through the same check as the ones of the draft model, which is
 asked only when the text has none. A pass with no match is a plain pass.
 

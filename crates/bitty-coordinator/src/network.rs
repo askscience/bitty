@@ -1494,6 +1494,8 @@ impl NetworkCoordinator {
         let (mut mtp_guessed, mut mtp_kept) = (0usize, 0usize);
         let mut text_lookup = TextLookup::new();
         let mut request_guesses = RequestGuesses::default();
+        // the earlier answers whose guesses were wrong in this request, and how many times
+        let mut history_misses: HashMap<u64, u32> = HashMap::new();
         // the times of the passes belong to this plan of the ring
         let plan_key = assignments
             .iter()
@@ -1522,8 +1524,10 @@ impl NetworkCoordinator {
             let text_before_pass = text_tokens.len();
             let mut guesses = Vec::new();
             let mut guess_source = "";
-            // the earlier answer the guesses come from, to count what it saved
+            // the earlier answer the guesses come from, to count what it saved, and what
+            // their chances promised
             let mut history_answer = None;
+            let mut history_promised = 0.0;
             let mtp_ready = std::mem::take(&mut mtp_next);
             if pending.len() == 1 && guess_mode != GuessCacheMode::Off {
                 let room = (max_new_tokens - produced).saturating_sub(1) as usize;
@@ -1543,17 +1547,42 @@ impl NetworkCoordinator {
                     guesses = found;
                     guess_source = "the request";
                 } else if guess_mode == GuessCacheMode::All {
-                    let history = self
+                    // As many as pay, from the chance of each: an answer the history holds in
+                    // one version is guessed far, one it holds in several that part ways is
+                    // guessed up to where they part.
+                    let limit = take_back_limit.min(room);
+                    let found = self
                         .guess_history
                         .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    if let Some(found) = history
+                        .unwrap_or_else(|poison| poison.into_inner())
                         .as_ref()
-                        .and_then(|history| history.propose_from(&text_tokens, count))
-                    {
-                        guesses = found.tokens;
-                        history_answer = Some(found.answer);
-                        guess_source = "earlier answers";
+                        .and_then(|history| {
+                            history.propose_avoiding(&text_tokens, limit, &history_misses)
+                        });
+                    if let Some(found) = found {
+                        let tuning = self.tuning();
+                        let chances: Vec<f64> = found
+                            .chances
+                            .iter()
+                            .map(|chance| tuning.history_chance(*chance))
+                            .collect();
+                        let mut count = tuning.best_count_for(&chances, found.tokens.len());
+                        if count == 0 && step % PROBE_EVERY_PASSES == 0 {
+                            count = 1;
+                        }
+                        if let Some(fixed) = fixed_guess_count() {
+                            count = fixed.min(found.tokens.len());
+                        }
+                        if count > 0 {
+                            guesses = found.tokens[..count].to_vec();
+                            history_answer = Some(found.answer);
+                            guess_source = "earlier answers";
+                            let mut all_right = 1.0;
+                            for chance in &found.chances[..count] {
+                                all_right *= f64::from(*chance);
+                                history_promised += all_right;
+                            }
+                        }
                     }
                 }
             }
@@ -1926,6 +1955,9 @@ impl NetworkCoordinator {
                 {
                     history.credit(answer, accepted);
                 }
+                if !done && accepted < guesses.len() {
+                    *history_misses.entry(answer).or_default() += 1;
+                }
             }
             if guess_source == "the MTP head" {
                 mtp_guessed += guesses.len();
@@ -1933,6 +1965,16 @@ impl NetworkCoordinator {
                 let mut tuning = self.tuning();
                 if !done {
                     tuning.record_head(head_promised, accepted);
+                }
+                if step > 0 {
+                    tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
+                }
+            } else if guess_source == "earlier answers" {
+                text_guessed += guesses.len();
+                text_kept += accepted;
+                let mut tuning = self.tuning();
+                if !done {
+                    tuning.record_history(history_promised, accepted);
                 }
                 if step > 0 {
                     tuning.record_pass(guesses.len(), started.elapsed().as_secs_f64() * 1000.0);
