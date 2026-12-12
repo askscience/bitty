@@ -1626,10 +1626,59 @@ fn without_tokens(text: &str) -> String {
     clean
 }
 
-/// What this node holds of its model, for the log of the leader.
+/// What this node holds of its model, for the log of the leader, with what it found of its
+/// network.
 fn node_holdings(config: &NodeConfig) -> String {
     let settings = BittySettings::load(bitty_data_dir(config.data_dir.as_deref()));
-    model_store::holdings(&settings, &config.model)
+    let holdings = model_store::holdings(&settings, &config.model);
+    let network = NETWORK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    match (holdings.is_empty(), network.is_empty()) {
+        (_, true) => holdings,
+        (true, false) => network,
+        (false, false) => format!("{holdings}; {network}"),
+    }
+}
+
+/// What the node found of its network, in words: whether a machine elsewhere can reach it
+/// straight or only through a relay.
+static NETWORK: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn network_words(report: &iroh::NetReport) -> String {
+    let port = std::env::var("BITTY_PORT").ok().filter(|port| !port.trim().is_empty());
+    if !report.has_udp() {
+        return "network: no UDP gets out, every link goes through a relay".to_string();
+    }
+    if report.mapping_varies_by_dest() == Some(true) {
+        return match port {
+            Some(port) => format!(
+                "network: strict NAT, its public port changes with each machine; UDP port {port} has to be forwarded to this machine for links to be direct"
+            ),
+            None => "network: strict NAT, its public port changes with each machine, so most links go through a relay; set BITTY_PORT and forward that UDP port to this machine".to_string(),
+        };
+    }
+    "network: other machines can reach it straight".to_string()
+}
+
+/// Keeps [`NETWORK`] up to date with what iroh finds, and says it in the log when it changes.
+fn watch_network(endpoint: Endpoint) {
+    tokio::spawn(async move {
+        use iroh::Watcher;
+        let mut said = String::new();
+        loop {
+            if let Some(report) = endpoint.net_report().get() {
+                let words = network_words(&report);
+                if words != said {
+                    eprintln!("bitty: {words}");
+                    said.clone_from(&words);
+                    *NETWORK.lock().unwrap_or_else(|poison| poison.into_inner()) = words;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
 }
 
 /// A scheduler on another machine, over gRPC or over iroh.
@@ -2978,8 +3027,16 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
     if let Some(relay) = nearest_relay().await {
         builder = builder.relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay)));
     }
+    // a fixed port, to forward on the router of a strict NAT
+    if let Some(port) = std::env::var("BITTY_PORT")
+        .ok()
+        .and_then(|port| port.trim().parse::<u16>().ok())
+    {
+        builder = builder.bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?;
+    }
     let endpoint = builder.bind().await?;
     let _ = timeout(Duration::from_secs(10), endpoint.online()).await;
+    watch_network(endpoint.clone());
     let node_id = endpoint.id().to_string();
     let bound_sockets = endpoint
         .bound_sockets()

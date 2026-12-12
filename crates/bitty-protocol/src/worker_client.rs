@@ -220,6 +220,29 @@ impl WorkerRpcClient {
     }
 }
 
+impl WorkerRpcClient {
+    /// The link to the worker in a few words, "direct 4 ms" or "relay 146 ms", for the log
+    /// of the leader. Empty when it is not known.
+    pub fn link_summary(&self) -> String {
+        let Self::Iroh(client) = self else {
+            return String::new();
+        };
+        let Some(path) = client.connection.as_ref().and_then(|connection| {
+            connection
+                .paths()
+                .into_iter()
+                .find(|path| path.is_selected())
+        }) else {
+            return String::new();
+        };
+        let kind = if path.is_relay() { "relay" } else { "direct" };
+        match path.rtt() {
+            Some(rtt) => format!("{kind} {} ms", rtt.as_millis()),
+            None => kind.to_string(),
+        }
+    }
+}
+
 impl IrohWorkerClient {
     /// Says in the log whether the worker is reached straight or through a relay, each time
     /// that changes. Through a relay every token crosses a server far away, which can cost

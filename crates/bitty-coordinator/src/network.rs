@@ -716,10 +716,21 @@ impl NetworkCoordinator {
                 };
                 tokio::select! {
                     result = self.prepare_workers(&assignments, &model_path) => match result {
-                        Ok(_) => println!(
-                            "workers ready in {:.1}s; topology_epoch={seen}",
-                            started.elapsed().as_secs_f64()
-                        ),
+                        Ok(_) => {
+                            println!(
+                                "workers ready in {:.1}s; topology_epoch={seen}",
+                                started.elapsed().as_secs_f64()
+                            );
+                            // the head on the leader opens now, not with the first request
+                            let head_here = assignments
+                                .last()
+                                .is_some_and(|assignment| assignment.range.head_elsewhere);
+                            if head_here {
+                                if let Err(err) = self.open_head(&model_path).await {
+                                    println!("{}", err.message());
+                                }
+                            }
+                        }
                         Err(err) => {
                             println!(
                                 "could not prepare the workers: {}; trying again",
@@ -1371,6 +1382,7 @@ impl NetworkCoordinator {
                 error: String::new(),
                 hop_micros: Vec::new(),
                 cancel: false,
+                ..Default::default()
             })
             .await
     }
@@ -1395,6 +1407,7 @@ impl NetworkCoordinator {
                 error: String::new(),
                 hop_micros: Vec::new(),
                 cancel: true,
+                ..Default::default()
             })
         }))
         .await;
@@ -1406,7 +1419,7 @@ impl NetworkCoordinator {
         last: &mut WorkerRpcClient,
         request_id: &str,
         step: u32,
-    ) -> Result<(ActivationTensor, Vec<u64>), Status> {
+    ) -> Result<(ActivationTensor, Vec<u64>, Vec<u64>, Vec<String>), Status> {
         let limit = chain_timeout();
         let result = tokio::time::timeout(limit, last.await_chain_result(request_id, step))
             .await
@@ -1424,7 +1437,7 @@ impl NetworkCoordinator {
             .ok_or_else(|| Status::internal("the last worker returned no result"))?;
         let output =
             ActivationTensor::try_from(output).map_err(|err| Status::internal(err.to_string()))?;
-        Ok((output, result.hop_micros))
+        Ok((output, result.hop_micros, result.send_micros, result.links))
     }
 
     async fn remote_generate_tokens(
@@ -1519,6 +1532,11 @@ impl NetworkCoordinator {
         // count when the workers pass the token on, else the wait of the coordinator for
         // it), and the whole time of the tokens
         let mut hop_micros = vec![0u64; worker_clients.len()];
+        // what each worker took to hand a step to the next one, as they tell it a step
+        // late: the prompt, then the sum and count of the passes after it, and the links
+        let mut prompt_sends: Vec<u64> = Vec::new();
+        let mut send_totals = vec![(0u64, 0u32); worker_clients.len().saturating_sub(1)];
+        let mut send_links = vec![String::new(); worker_clients.len().saturating_sub(1)];
         let mut token_micros = 0u64;
         let generation_started = Instant::now();
         // Speculative decoding: a small model guesses the next tokens, the workers run the
@@ -1836,6 +1854,7 @@ impl NetworkCoordinator {
             let mut rode = false;
             let (mut draft_micros, mut wait_micros) = (0u64, 0u64);
             let mut pass_hops = Vec::new();
+            let mut pass_sends: Vec<u64> = Vec::new();
             if let Some(endpoints) = &route {
                 // a guess that was right is the pass of its token: it went out a pass ago
                 let riding = flying.take().is_some();
@@ -1849,7 +1868,7 @@ impl NetworkCoordinator {
                         let (last_part, early) = parts.split_last().expect("two pieces at least");
                         let wait_started = Instant::now();
                         for (part, _, _) in early {
-                            let (output, _) =
+                            let (output, ..) =
                                 Self::chain_wait(last, &run_id, part.token_position).await?;
                             early_parts.push(output);
                         }
@@ -1915,9 +1934,25 @@ impl NetworkCoordinator {
                 }
                 .await;
                 match result {
-                    Ok((output, micros)) => {
+                    Ok((output, micros, sends, links)) => {
                         if trace {
                             pass_hops = micros.clone();
+                            pass_sends = sends.clone();
+                        }
+                        for (slot, link) in send_links.iter_mut().zip(&links) {
+                            if !link.is_empty() {
+                                *slot = link.clone();
+                            }
+                        }
+                        if step == first_step + 1 {
+                            prompt_sends = sends.clone();
+                        } else if step > first_step + 1 {
+                            for (total, micros) in send_totals.iter_mut().zip(&sends) {
+                                if *micros > 0 {
+                                    total.0 += micros;
+                                    total.1 += 1;
+                                }
+                            }
                         }
                         if step > first_step {
                             for (total, micros) in hop_micros.iter_mut().zip(micros) {
@@ -2249,8 +2284,20 @@ impl NetworkCoordinator {
                 } else {
                     String::new()
                 };
+                let sends = if pass_sends.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", hand-overs of the pass before [{}]",
+                        pass_sends
+                            .iter()
+                            .map(|micros| format!("{:.0}", ms(*micros)))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
                 trace_lines.push(format!(
-                    "pass {pass_step}: {} {:.0} ms, draft {:.0}, wait for the answer {:.0}, workers [{}], {guess_fate}, take back {:.0}{checked}",
+                    "pass {pass_step}: {} {:.0} ms, draft {:.0}, wait for the answer {:.0}, workers [{}]{sends}, {guess_fate}, take back {:.0}{checked}",
                     if rode { "rode a guess" } else { "sent" },
                     ms(pass_micros),
                     ms(draft_micros),
@@ -2434,6 +2481,35 @@ impl NetworkCoordinator {
                 in_hops,
                 hops.join(", ")
             );
+            if send_totals.iter().any(|(_, count)| *count > 0) || !prompt_sends.is_empty() {
+                let links: Vec<String> = assignments
+                    .windows(2)
+                    .zip(send_totals.iter().zip(&send_links))
+                    .enumerate()
+                    .map(|(index, (pair, ((total, count), link)))| {
+                        let prompt = prompt_sends
+                            .get(index)
+                            .map(|micros| format!(", the prompt {:.0}", *micros as f64 / 1000.0))
+                            .unwrap_or_default();
+                        format!(
+                            "{} to {} ({}): {:.0}{prompt}",
+                            pair[0].node_id.0,
+                            pair[1].node_id.0,
+                            if link.is_empty() { "?" } else { link },
+                            *total as f64 / f64::from((*count).max(1)) / 1000.0
+                        )
+                    })
+                    .collect();
+                let last_link = worker_clients
+                    .last()
+                    .map(|client| client.link_summary())
+                    .filter(|link| !link.is_empty())
+                    .unwrap_or_else(|| "?".to_string());
+                println!(
+                    "hand-overs, ms per pass: {}; the last worker answers the leader over {last_link}",
+                    links.join(", ")
+                );
+            }
             if guess_mode != GuessCacheMode::Off || mtp_want > 0 {
                 println!("guesses: {}", self.tuning().summary());
             }

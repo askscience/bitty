@@ -268,6 +268,11 @@ message ChainStep {
   // worker that has not started it drops it, one that is working on it stops. Nothing is
   // handed on and no result is kept. Only a guess can be taken back.
   bool cancel = 5;
+  // How long each sender before the receiver took to hand over its previous step of the
+  // same request, in microseconds (0 when it had none), and the link it used: one entry
+  // per worker so far. One step late, so the leader sees what every link costs.
+  repeated uint64 send_micros = 6;
+  repeated string links = 7;
 }
 
 message ChainAck {
@@ -283,6 +288,9 @@ message ChainResult {
   ActivationTensor activation = 1;
   string error = 2;
   repeated uint64 hop_micros = 3;
+  // As in ChainStep, for every worker but the last.
+  repeated uint64 send_micros = 4;
+  repeated string links = 5;
 }
 
 service CoordinatorService {

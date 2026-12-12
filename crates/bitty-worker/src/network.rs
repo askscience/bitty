@@ -39,6 +39,9 @@ pub struct NetworkWorker<E = FakeLayerExecutor> {
     handovers: Line,
     taken_back: TakenBack,
     slow_steps: crate::slow::SlowSteps,
+    /// How long the last hand-over of each request to the next worker took, in
+    /// microseconds, and the link it used. It goes to the leader with the next step.
+    last_sends: Arc<std::sync::Mutex<HashMap<String, (u64, String)>>>,
 }
 
 // written out because the derive would ask the executor itself to be `Clone`
@@ -59,6 +62,7 @@ impl<E> Clone for NetworkWorker<E> {
             handovers: self.handovers.clone(),
             taken_back: self.taken_back.clone(),
             slow_steps: self.slow_steps.clone(),
+            last_sends: self.last_sends.clone(),
         }
     }
 }
@@ -272,6 +276,7 @@ where
             stages: Line::default(),
             handovers: Line::default(),
             taken_back: TakenBack::default(),
+            last_sends: Default::default(),
             slow_steps: crate::slow::SlowSteps::default(),
         }
     }
@@ -353,7 +358,9 @@ where
         activation: ActivationTensor,
         route: Vec<String>,
         mut hop_micros: Vec<u64>,
+        sends: (Vec<u64>, Vec<String>),
     ) {
+        let (mut send_micros, mut links) = sends;
         let guess = activation.guess;
         if !self.taken_back.start(&key, guess) {
             return;
@@ -394,20 +401,43 @@ where
                     activation: Some((&output).into()),
                     error: String::new(),
                     hop_micros,
+                    send_micros,
+                    links,
                 },
             );
             return;
         };
+        let (last_micros, last_link) = self
+            .last_sends
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&key.0)
+            .cloned()
+            .unwrap_or_default();
+        send_micros.push(last_micros);
+        links.push(last_link);
         let step = ChainStep {
             activation: Some((&output).into()),
             route: rest.to_vec(),
             error: String::new(),
             hop_micros: hop_micros.clone(),
             cancel: false,
+            send_micros,
+            links,
         };
         let (worker, next, rest) = (self.clone(), next.clone(), rest.to_vec());
         self.handovers.push(async move {
-            if let Err(status) = worker.send_chain_step(&next, step).await {
+            let sent = Instant::now();
+            let result = worker.send_chain_step(&next, step).await;
+            if result.is_ok() {
+                let link = worker.link_to(&next).await;
+                worker
+                    .last_sends
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(key.0.clone(), (sent.elapsed().as_micros() as u64, link));
+            }
+            if let Err(status) = result {
                 let error = format!(
                     "worker {} could not hand its result to {}: {}",
                     worker.node_id.0,
@@ -441,6 +471,7 @@ where
                     activation: None,
                     error,
                     hop_micros,
+                    ..Default::default()
                 },
             );
             return;
@@ -455,6 +486,7 @@ where
             error,
             hop_micros,
             cancel: false,
+            ..Default::default()
         };
         if let Err(status) = self.send_chain_step(last, step).await {
             eprintln!(
@@ -462,6 +494,15 @@ where
                 endpoint_name(last),
                 status_text(&status)
             );
+        }
+    }
+
+    /// The link to a worker this one hands results to, in a few words.
+    async fn link_to(&self, endpoint: &str) -> String {
+        let known = self.peers.lock().await.get(endpoint).cloned();
+        match known {
+            Some(client) => client.lock().await.link_summary(),
+            None => String::new(),
         }
     }
 
@@ -717,6 +758,10 @@ where
         self.executor.end_request(&request_id).await;
         self.chain_results.forget(&request_id);
         self.taken_back.forget(&request_id);
+        self.last_sends
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&request_id);
         Ok(Response::new(CleanupResponse { cleaned: true }))
     }
 
@@ -746,6 +791,7 @@ where
                     activation: None,
                     error: step.error,
                     hop_micros: step.hop_micros,
+                    ..Default::default()
                 },
             );
             return Ok(Response::new(ChainAck { accepted: true }));
@@ -755,7 +801,13 @@ where
         let worker = self.clone();
         self.stages.push(async move {
             worker
-                .run_chain_step(key, activation, step.route, step.hop_micros)
+                .run_chain_step(
+                    key,
+                    activation,
+                    step.route,
+                    step.hop_micros,
+                    (step.send_micros, step.links),
+                )
                 .await;
         });
         Ok(Response::new(ChainAck { accepted: true }))
@@ -918,6 +970,7 @@ mod tests {
             activation: None,
             error: error.into(),
             hop_micros: Vec::new(),
+            ..Default::default()
         }
     }
 

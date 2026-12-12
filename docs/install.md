@@ -329,6 +329,31 @@ bitty: relay https://euc1-1.relay.n0.iroh-canary.iroh.link./, 34 ms away
 `BITTY_RELAY=default` in `~/.bitty/env` leaves the choice to iroh, which has
 been seen to pick a relay on the other side of the ocean.
 
+Each node also tells the leader what kind of network it is on, and `bitty
+cluster nodes` shows it under the node:
+
+```
+network: other machines can reach it straight
+network: strict NAT, its public port changes with each machine, so most links go through a relay; set BITTY_PORT and forward that UDP port to this machine
+network: no UDP gets out, every link goes through a relay
+```
+
+Behind a strict NAT (some routers, mobile networks, many offices) a node is
+reached through a relay by every other node, even one on the same street. Then
+`BITTY_PORT=4433` in `~/.bitty/env` makes the node always listen on that UDP
+port, and forwarding that port on the router to the machine lets the others
+reach it straight. Without `BITTY_PORT` the port changes at every start.
+
+With `BITTY_TIMING=1` the leader also writes, after each request, what each
+node took to hand a step to the next one, and over which link:
+
+```
+hand-overs, ms per pass: bitty-bb92b6b6 to bitty-cc7192e8 (direct 4 ms): 6, the prompt 30, ...; the last worker answers the leader over relay 146 ms
+```
+
+"the prompt" is the hand-over of the whole prompt, where the size of the state
+counts more than the round trip.
+
 ## The leader's rate limit
 
 The leader answers each caller at most 100 requests a second. Over iroh a
