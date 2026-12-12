@@ -826,6 +826,8 @@ const FIRST_CHANCE: f64 = 0.6;
 /// The average time of the passes with as many guesses is a plain mean of the first ones,
 /// then follows the last this many.
 const TIME_MEMORY: f64 = 8.0;
+/// How many times slower than expected a pass may count.
+const SLOW_PASS_LIMIT: f64 = 3.0;
 /// Before two sizes of pass were timed: how much longer each guess makes a pass, as a share
 /// of a pass. Measured on a ring of four with three hops through a relay: about 0.2.
 const ASSUMED_COST_PER_GUESS: f64 = 0.2;
@@ -898,6 +900,13 @@ impl GuessTuning {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
+        // A pass far slower than expected (nodes that still read their weights from disk
+        // after a start, a relay that stalled) counts as only a few times slower: once, a
+        // pass of 9 s with 8 guesses made the leader stop guessing for good.
+        let ms = match self.pass_ms(guesses) {
+            Some(expected) => ms.min(expected * SLOW_PASS_LIMIT),
+            None => ms,
+        };
         if self.times.len() <= guesses {
             self.times.resize(guesses + 1, None);
         }
@@ -1213,6 +1222,22 @@ mod tests {
             tuning.record_head(2.0, 1);
         }
         assert!((tuning.head_chance(0.8) - 0.4).abs() < 0.05);
+    }
+
+    #[test]
+    fn one_very_slow_pass_does_not_stop_the_guesses() {
+        let mut tuning = GuessTuning::default();
+        for _ in 0..20 {
+            tuning.record_pass(0, 420.0);
+        }
+        for _ in 0..5 {
+            tuning.record_pass(1, 450.0);
+        }
+        // the first pass with many guesses met nodes still reading their weights
+        tuning.record_pass(8, 9000.0);
+        tuning.record_pass(4, 855.0);
+        let four = tuning.pass_ms(4).unwrap();
+        assert!(four < 1500.0, "a pass with 4 guesses is taken to cost {four} ms");
     }
 
     #[test]
