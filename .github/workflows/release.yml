@@ -252,7 +252,7 @@ jobs:
           Start-Sleep -Seconds 2
           Remove-Item "$env:BITTY_HOME\VERSION"
           & scripts\install.ps1
-          Stop-Process -Id $busy.Id -Force
+          Stop-Process -Id $busy.Id -Force -ErrorAction SilentlyContinue
           # the updater as the task runs it
           & "$env:BITTY_HOME\bin\bitty-update.ps1" -Update
           if (Test-Path "$env:BITTY_HOME\update.log") { Get-Content "$env:BITTY_HOME\update.log" }
