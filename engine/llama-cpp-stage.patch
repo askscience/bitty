@@ -1472,8 +1472,165 @@ index bc93fe5..419775b 100644
      // note that this function uses different SWA parameters from those in the hparams
      // note: inlined on purpose for performance reasons
      // TODO: think of a better place for this function
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..7b7e380 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -14,6 +14,19 @@
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
++#include <chrono>
++#include <thread>
++#include <tuple>
++#if defined(_WIN32)
++#   ifndef NOMINMAX
++#       define NOMINMAX
++#   endif
++#   include <windows.h>
++#else
++#   include <fcntl.h>
++#   include <sys/mman.h>
++#   include <unistd.h>
++#endif
+ 
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+@@ -1608,6 +1621,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+             }
+ 
+             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
++            stage_read_ahead = !prefetch && use_mmap;
+ 
+             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                     lazy.for_file(idx));
+@@ -1703,6 +1717,80 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
+     return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
+ }
+ 
++void llama_model_loader::release_copied(const llama_tensor_weight & w, size_t n_size) const {
++    mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + n_size);
++#if defined(__linux__)
++    // the copy is all the engine uses: the file pages would only sit in memory beside it
++    const size_t page  = (size_t) sysconf(_SC_PAGESIZE);
++    const size_t first = (w.offs + page - 1) / page * page;
++    const size_t last  = (w.offs + n_size) / page * page;
++    if (last > first) {
++        posix_fadvise(files.at(w.idx)->file_id(), (off_t) first, (off_t) (last - first), POSIX_FADV_DONTNEED);
++    }
++#endif
++}
++
++void llama_model_loader::read_kept_ahead() {
++    const char * env = getenv("BITTY_READ_AHEAD");
++    if (env && strcmp(env, "0") == 0) {
++        kept_ranges.clear();
++        return;
++    }
++    std::sort(kept_ranges.begin(), kept_ranges.end());
++    struct span { const uint8_t * addr; size_t len; };
++    std::vector<span> spans;
++    size_t total = 0;
++    for (const auto & [idx, first, last] : kept_ranges) {
++        const uint8_t * base = (const uint8_t *) mappings.at(idx)->addr();
++        if (!spans.empty() && spans.back().addr + spans.back().len >= base + first) {
++            const uint8_t * end = std::max(spans.back().addr + spans.back().len, base + last);
++            total += (size_t) (end - (spans.back().addr + spans.back().len));
++            spans.back().len = (size_t) (end - spans.back().addr);
++        } else {
++            spans.push_back({ base + first, last - first });
++            total += last - first;
++        }
++    }
++    kept_ranges.clear();
++    if (total == 0) {
++        return;
++    }
++    size_t memory = 0;
++#if defined(_WIN32)
++    MEMORYSTATUSEX status = {};
++    status.dwLength = sizeof(status);
++    if (GlobalMemoryStatusEx(&status)) { memory = (size_t) status.ullTotalPhys; }
++#else
++    memory = (size_t) sysconf(_SC_PHYS_PAGES) * (size_t) sysconf(_SC_PAGESIZE);
++#endif
++    if (memory != 0 && total > memory / 10 * 7) {
++        fprintf(stderr, "bitty-stage: %zu MiB of weights are not read ahead: the memory could not hold them\n", total >> 20);
++        return;
++    }
++    // the engine reads a page the first time a token needs it; reading them now, in file
++    // order and behind the engine, puts them in memory at the speed of the disk
++    std::thread([spans = std::move(spans), total]() {
++        const auto t0 = std::chrono::steady_clock::now();
++        const size_t page = 4096;
++        for (const auto & s : spans) {
++#if defined(__linux__) && defined(MADV_POPULATE_READ)
++            const uintptr_t first = ((uintptr_t) s.addr + page - 1) / page * page;
++            const uintptr_t last  = ((uintptr_t) s.addr + s.len) / page * page;
++            if (last > first && madvise((void *) first, last - first, MADV_POPULATE_READ) == 0) {
++                continue;
++            }
++#endif
++            volatile uint8_t sink = 0;
++            for (size_t at = 0; at < s.len; at += page) {
++                sink = sink + s.addr[at];
++            }
++            (void) sink;
++        }
++        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        fprintf(stderr, "bitty-stage: read %zu MiB of weights ahead in %.1fs\n", total >> 20, secs);
++    }).detach();
++}
++
+ void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
+     if (!use_mmap) { return; }
+     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
+@@ -1914,8 +2002,14 @@ bool llama_model_loader::load_all_data(
+                 auto & mmap_used = mmaps_used[weight->idx];
+                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
++                if (stage_read_ahead) {
++                    kept_ranges.emplace_back(weight->idx, weight->offs, weight->offs + n_size);
++                }
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++                if (stage_read_ahead && use_mmap) {
++                    release_copied(*weight, n_size);
++                }
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
+@@ -2052,6 +2146,9 @@ bool llama_model_loader::load_all_data(
+                 }
+             }
+         }
++        if (stage_read_ahead) {
++            read_kept_ahead();
++        }
+         if (progress_callback) {
+             // Even though the model is done loading, we still honor
+             // cancellation since we need to free allocations.
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..9c277cd 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -258,6 +258,14 @@ struct llama_model_loader {
+     // release a weight's mmap pages
+     void unmap_weight(const llama_tensor_weight & w) const;
+ 
++    // A stage (mappings made without prefetch): the file ranges of the weights that stay
++    // mapped are read ahead after the load, and the pages of the weights copied out of the
++    // mapping (repacked for the CPU) are given back to the system.
++    bool stage_read_ahead = false;
++    std::vector<std::tuple<uint32_t, size_t, size_t>> kept_ranges;
++    void release_copied(const llama_tensor_weight & w, size_t n_size) const;
++    void read_kept_ahead();
++
+     // read a byte range of a weight's data
+     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
+     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 57d3a03..336ea4f 100644
+index 57d3a03..2a3966e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1813,6 +1813,37 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
@@ -1514,7 +1671,18 @@ index 57d3a03..336ea4f 100644
      pimpl->n_bytes = ml.n_bytes;
  
      pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
-@@ -2538,6 +2569,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2027,7 +2058,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    // A stage maps the whole file but uses only its layers: populating all of it would read
++    // and hold the other layers too. Its own weights are read ahead once loaded instead.
++    ml.init_mappings(params.stage_layer_end == 0, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2538,6 +2571,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.bid != -1) {
          // blocks that are not model layers (e.g. the blocks of a head) go with the output
          buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
@@ -1527,7 +1695,7 @@ index 57d3a03..336ea4f 100644
      }
      ggml_tensor * t = ml.create_tensor(
          hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-@@ -3484,17 +3521,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3484,17 +3523,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                 arch == LLM_ARCH_ZONOS3) {
@@ -1549,7 +1717,7 @@ index 57d3a03..336ea4f 100644
                              };
                          }
  
-@@ -3725,6 +3763,10 @@ llama_model_params llama_model_default_params() {
+@@ -3725,6 +3765,10 @@ llama_model_params llama_model_default_params() {
          /*.no_host                     =*/ false,
          /*.no_alloc                    =*/ false,
          /*.load_mtp                    =*/ false,
@@ -1560,7 +1728,7 @@ index 57d3a03..336ea4f 100644
      };
  
      return result;
-@@ -3758,6 +3800,47 @@ int32_t llama_model_n_layer(const llama_model * model) {
+@@ -3758,6 +3802,47 @@ int32_t llama_model_n_layer(const llama_model * model) {
      return model->hparams.n_layer();
  }
  

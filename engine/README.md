@@ -25,6 +25,11 @@ process load and run only a layer range.
   file that holds only its own tensors (see "Stage files" below).
 - KV cache and recurrent (Gated DeltaNet) state are allocated only for the
   layers in the range.
+- A stage maps the file without populating it. After the load it reads ahead
+  only the ranges of the weights it keeps mapped (`bitty-stage: read N MiB of
+  weights ahead`), and gives back to the system the file pages of weights it
+  copied out of the mapping (CPU repack): `munmap` plus `POSIX_FADV_DONTNEED`
+  on Linux. `BITTY_READ_AHEAD=0` turns the read-ahead off.
 - Only the `qwen4exp` architecture (Qwen4) is supported; other architectures
   refuse a stage range. Until 2026-12-11 the patch was for `qwen35` and
   `qwen35moe` (Qwen3.5) on an older llama.cpp; the notes below on the 0.8B and

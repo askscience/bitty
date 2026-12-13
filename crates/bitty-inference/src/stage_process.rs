@@ -326,12 +326,26 @@ impl StageProcess {
             let last_output = last_output.clone();
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 4096];
+                // Lines the engine marks with `bitty-stage: ` are for the node's log.
+                let mut line = Vec::<u8>::new();
                 while let Ok(read) = stderr.read(&mut chunk) {
                     if read == 0 {
                         break;
                     }
                     if show_output {
                         let _ = io::stderr().write_all(&chunk[..read]);
+                    }
+                    for &byte in &chunk[..read] {
+                        if byte != b'\n' {
+                            if line.len() < 1024 {
+                                line.push(byte);
+                            }
+                            continue;
+                        }
+                        if let Some(text) = line.strip_prefix(b"bitty-stage: ") {
+                            println!("{}", String::from_utf8_lossy(text).trim_end());
+                        }
+                        line.clear();
                     }
                     let mut kept = last_output.lock().unwrap_or_else(|lock| lock.into_inner());
                     kept.extend_from_slice(&chunk[..read]);
