@@ -23,13 +23,13 @@ const DEFAULT_TEMPERATURE: f32 = 0.7;
 
 struct Server {
     settings: BittySettings,
-    backend: ApiBackend,
+    backend: Result<ApiBackend, String>,
     key: Option<String>,
 }
 
 pub async fn serve(
     settings: BittySettings,
-    backend: ApiBackend,
+    backend: Result<ApiBackend, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let key = std::env::var("BITTY_API_KEY")
         .ok()
@@ -205,6 +205,11 @@ async fn handle(mut stream: TcpStream, server: &Arc<Server>) -> Result<(), Strin
             write_response(&mut stream, 200, "application/json", body.as_bytes()).await
         }
         ("POST", path) => match Answer::from_body(path, &body, &server.settings) {
+            Some(Ok(_)) if server.backend.is_err() => {
+                let err = server.backend.as_ref().err().cloned().unwrap_or_default();
+                let message = format!("this machine is in no cluster yet: {err}");
+                write_error(&mut stream, 503, "server_error", &message).await
+            }
             Some(Ok(answer)) => answer.run(&mut stream, server).await,
             Some(Err(err)) => write_error(&mut stream, 400, "invalid_request_error", &err).await,
             None => write_error(&mut stream, 404, "not_found", "unknown endpoint").await,
@@ -355,12 +360,16 @@ impl Answer {
         // The answer comes on its own task, so a client that goes away or a stop sequence
         // can end it: aborting the task drops the stream to the leader.
         let task = tokio::spawn(async move {
-            let result = server
-                .backend
-                .generate(request, move |token| {
-                    let _ = sender.send(token);
-                })
-                .await;
+            let result = match &server.backend {
+                Ok(backend) => {
+                    backend
+                        .generate(request, move |token| {
+                            let _ = sender.send(token);
+                        })
+                        .await
+                }
+                Err(err) => Err(err.clone()),
+            };
             let _ = done_sender.send(result);
         });
         let result = self.relay(stream, &mut tokens, &mut done).await;

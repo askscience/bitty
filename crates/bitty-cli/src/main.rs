@@ -957,8 +957,14 @@ async fn run_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>
         &settings.data_dir,
         format!("starting api server on {}", settings.api_host),
     )?;
-    let node = resolve_cluster_node("", config.data_dir.as_deref())?;
-    let backend = ApiBackend::open(&node).await?;
+    // Without a cluster the server still starts, and every answer says why it cannot come.
+    let backend = match resolve_cluster_node("", config.data_dir.as_deref()) {
+        Ok(node) => ApiBackend::open(&node).await,
+        Err(err) => Err(err.to_string()),
+    };
+    if let Err(err) = &backend {
+        eprintln!("bitty serve: no cluster to answer with yet: {err}");
+    }
     server::serve(settings, backend).await
 }
 
