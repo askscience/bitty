@@ -91,6 +91,8 @@ pub struct NetworkCoordinator {
     /// When the order of the ring was last changed for shorter trips: it moves layers, so
     /// not more than once in `RING_ORDER_PAUSE`.
     ring_reordered: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// The plan before the order of the ring was last changed, until the new one loads.
+    ring_before: Arc<std::sync::Mutex<Option<Vec<(NodeId, u32, u32, Quantization)>>>>,
     /// When the leader last said why the order of the ring stays.
     ring_logged: Arc<std::sync::Mutex<Option<Instant>>>,
     /// The model as the nodes can fetch it, told to each node that registers.
@@ -537,6 +539,7 @@ impl NetworkCoordinator {
             link_rtts: Arc::default(),
             ring_reordered: Arc::default(),
             ring_logged: Arc::default(),
+            ring_before: Arc::default(),
             conversations: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
@@ -808,13 +811,23 @@ impl NetworkCoordinator {
                                 }
                             }
                             self.warm_up().await;
+                            // the new order loaded: it is the one to go back to from now on
+                            *self
+                                .ring_before
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner()) = None;
                         }
                         Err(err) => {
                             println!(
                                 "could not prepare the workers: {}; trying again",
                                 err.message()
                             );
-                            // the same plan is tried again after the settle time
+                            // a new order of the ring that a node cannot load goes back to
+                            // the order before it; any other plan is tried again after the
+                            // settle time
+                            if self.undo_ring_order().await {
+                                continue;
+                            }
                             prepared = String::new();
                             seen_at = Instant::now();
                         }
@@ -1261,6 +1274,10 @@ impl NetworkCoordinator {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        *self
+            .ring_before
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(plan.ranges.clone());
         remember_ranges(&mut plan, ranges);
         drop(plan);
         *self
@@ -1268,6 +1285,25 @@ impl NetworkCoordinator {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
         self.advance_epoch().await;
+    }
+
+    /// Puts back the order of the ring from before its last change, while the new one has
+    /// not loaded. `true` when there was one to put back.
+    async fn undo_ring_order(&self) -> bool {
+        let before = self
+            .ring_before
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        let Some(before) = before else {
+            return false;
+        };
+        println!(
+            "the shorter order of the ring could not be loaded: it goes back to the one before"
+        );
+        remember_ranges(&mut *self.plan.lock().await, before);
+        self.advance_epoch().await;
+        true
     }
 
     async fn planned_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {

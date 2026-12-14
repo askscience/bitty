@@ -83,7 +83,9 @@ pub fn ring_trips_ms(order: &[&HardwareProfile], links: &RingLinks) -> Option<f6
 
 /// A shorter order of the ring for `ranges`, with the trips of a pass before and after, in
 /// round-trip milliseconds. Each node keeps its count of layers and its quantization; the
-/// first range stays first, as it holds the layers that read the token ids. `None` when
+/// first range stays first, as it holds the layers that read the token ids, and the last
+/// stays last, as its stage file carries more than its layers (3.9 GB for the last three
+/// layers of Qwen4 in Q2, which a machine given the middle ones could not load). `None` when
 /// the present order is the shortest, when no order saves enough to be worth the layers it
 /// moves, or when a link was not measured yet.
 #[allow(clippy::type_complexity)]
@@ -92,7 +94,8 @@ pub fn shorter_ring(
     profiles: &[HardwareProfile],
     links: &RingLinks,
 ) -> Option<(Vec<(NodeId, u32, u32, Quantization)>, f64, f64)> {
-    if ranges.len() < 3 || ranges.len() - 1 > MAX_PERMUTED {
+    // with the first and the last fixed, three nodes have no other order
+    if ranges.len() < 4 || ranges.len() - 2 > MAX_PERMUTED {
         return None;
     }
     let profile = |node: &NodeId| profiles.iter().find(|profile| &profile.node_id == node);
@@ -102,11 +105,13 @@ pub fn shorter_ring(
         .collect::<Option<Vec<_>>>()?;
     let now = ring_trips_ms(&nodes, links)?;
 
-    let mut rest = (1..nodes.len()).collect::<Vec<_>>();
+    let last = nodes.len() - 1;
+    let mut rest = (1..last).collect::<Vec<_>>();
     let mut best: Option<(f64, Vec<usize>)> = None;
     permute(&mut rest, 0, &mut |order| {
         let ring = std::iter::once(nodes[0])
             .chain(order.iter().map(|&index| nodes[index]))
+            .chain(std::iter::once(nodes[last]))
             .collect::<Vec<_>>();
         if let Some(trips) = ring_trips_ms(&ring, links) {
             if best.as_ref().is_none_or(|(shortest, _)| trips < *shortest) {
@@ -122,6 +127,7 @@ pub fn shorter_ring(
     let mut cursor = 0;
     let reordered = std::iter::once(0)
         .chain(order)
+        .chain(std::iter::once(last))
         .map(|index| {
             let (node, start, end, quantization) = &ranges[index];
             let begin = cursor;
@@ -184,8 +190,9 @@ mod tests {
         NodeId::new(name)
     }
 
-    /// The ring of the measures of 2026-12-14: the leader, a PC on its network, and two PCs
-    /// far away; the one reaches the other only through a relay, the other way is short.
+    /// A ring like the one of 2026-12-14, with one far PC more: the leader, a PC on its
+    /// network, and three PCs far away. `far-a` reaches `far-c` only through a relay; the
+    /// other way is short.
     fn home_ring() -> (
         Vec<(NodeId, u32, u32, Quantization)>,
         Vec<HardwareProfile>,
@@ -195,22 +202,30 @@ mod tests {
             node("leader", 0.5, false),
             node("lan", 4.0, true),
             node("far-a", 80.0, true),
+            node("far-c", 85.0, true),
             node("far-b", 90.0, true),
         ];
         let ranges = vec![
-            (id("leader"), 0, 26, Quantization::Fp16),
-            (id("lan"), 26, 29, Quantization::Q3),
-            (id("far-a"), 29, 37, Quantization::Q2),
+            (id("leader"), 0, 24, Quantization::Fp16),
+            (id("lan"), 24, 27, Quantization::Q3),
+            (id("far-a"), 27, 35, Quantization::Q2),
+            (id("far-c"), 35, 37, Quantization::Q2),
             (id("far-b"), 37, 40, Quantization::Q2),
         ];
         let mut links = RingLinks::default();
         for (from, to, rtt_ms) in [
             ("lan", "far-a", 140.0),
             ("far-a", "lan", 140.0),
+            ("lan", "far-c", 150.0),
+            ("far-c", "lan", 150.0),
             ("lan", "far-b", 200.0),
             ("far-b", "lan", 200.0),
-            ("far-a", "far-b", 600.0),
-            ("far-b", "far-a", 100.0),
+            ("far-a", "far-c", 600.0),
+            ("far-c", "far-a", 100.0),
+            ("far-a", "far-b", 120.0),
+            ("far-b", "far-a", 120.0),
+            ("far-c", "far-b", 110.0),
+            ("far-b", "far-c", 110.0),
         ] {
             links.note(&id(from), &id(to), rtt_ms);
         }
@@ -228,11 +243,14 @@ mod tests {
     fn the_slow_direction_of_a_pair_is_avoided() {
         let (ranges, profiles, links) = home_ring();
         let (reordered, now, shortest) = shorter_ring(&ranges, &profiles, &links).unwrap();
-        // leader to lan 4, lan to far-a 140, far-a to far-b 600, back 90
-        assert_eq!(now, 0.5 + 4.0 + 140.0 + 600.0 + 90.0);
-        // far-b hands over to far-a the short way, then far-a to lan, lan back to the leader
-        assert_eq!(names(&reordered), ["leader", "far-b", "far-a", "lan"]);
-        assert_eq!(shortest, 0.5 + 90.0 + 100.0 + 140.0 + 4.0);
+        // leader to lan 4, lan to far-a 140, far-a to far-c 600, far-c to far-b 110, back 90
+        assert_eq!(now, 0.5 + 4.0 + 140.0 + 600.0 + 110.0 + 90.0);
+        // the first and the last stay; far-c hands over to far-a the short way
+        assert_eq!(
+            names(&reordered),
+            ["leader", "lan", "far-c", "far-a", "far-b"]
+        );
+        assert_eq!(shortest, 0.5 + 4.0 + 150.0 + 100.0 + 120.0 + 90.0);
         // every node keeps its count of layers and its quantization, and the ranges follow
         let mut cursor = 0;
         for (node, start, end, quantization) in &reordered {
@@ -244,6 +262,13 @@ mod tests {
             cursor = *end;
         }
         assert_eq!(cursor, 40);
+    }
+
+    #[test]
+    fn three_nodes_keep_their_order() {
+        let (ranges, profiles, links) = home_ring();
+        let three = [ranges[0].clone(), ranges[2].clone(), ranges[4].clone()];
+        assert!(shorter_ring(&three, &profiles, &links).is_none());
     }
 
     #[test]
@@ -265,12 +290,12 @@ mod tests {
     fn a_small_saving_moves_nothing() {
         let (ranges, profiles, _) = home_ring();
         let mut links = RingLinks::default();
-        for from in ["lan", "far-a", "far-b"] {
-            for to in ["lan", "far-a", "far-b"] {
+        for from in ["lan", "far-a", "far-b", "far-c"] {
+            for to in ["lan", "far-a", "far-b", "far-c"] {
                 links.note(&id(from), &id(to), 100.0);
             }
         }
-        links.note(&id("far-a"), &id("far-b"), 110.0);
+        links.note(&id("far-a"), &id("far-c"), 110.0);
         assert!(shorter_ring(&ranges, &profiles, &links).is_none());
     }
 }
