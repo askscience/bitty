@@ -17,22 +17,22 @@ const WORTH_MS: f64 = 30.0;
 /// Past this many nodes after the first, every order is not tried: 7! is 5040 orders.
 const MAX_PERMUTED: usize = 7;
 
-/// The round trips between pairs of workers, as both of them measured them.
+/// The round trips between workers, as the one that hands the token on measured them. The
+/// two directions of a pair are kept apart: iroh can reach a machine straight from one end
+/// and only through a relay from the other (two home PCs measured 92 ms one way and 287 ms
+/// the other).
 #[derive(Clone, Debug, Default)]
 pub struct RingLinks {
     pairs: HashMap<(NodeId, NodeId), f64>,
 }
 
 impl RingLinks {
-    /// What `from` measured to `to`. A pair measured from both ends keeps the shorter one:
-    /// the longer waited on something else.
+    /// What `from` measured to `to`.
     pub fn note(&mut self, from: &NodeId, to: &NodeId, rtt_ms: f64) {
         if from == to || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
             return;
         }
-        let key = Self::key(from, to);
-        let known = self.pairs.entry(key).or_insert(rtt_ms);
-        *known = known.min(rtt_ms);
+        self.pairs.insert((from.clone(), to.clone()), rtt_ms);
     }
 
     /// The pairs measured, shortest first, for a log.
@@ -44,22 +44,14 @@ impl RingLinks {
         }
         pairs
             .iter()
-            .map(|((a, b), rtt)| format!("{}-{} {rtt:.0} ms", a.0, b.0))
+            .map(|((a, b), rtt)| format!("{} to {} {rtt:.0} ms", a.0, b.0))
             .collect::<Vec<_>>()
             .join(", ")
     }
 
-    fn key(a: &NodeId, b: &NodeId) -> (NodeId, NodeId) {
-        if a.0 <= b.0 {
-            (a.clone(), b.clone())
-        } else {
-            (b.clone(), a.clone())
-        }
-    }
-
-    /// The round trip between two nodes. A node the leader reaches without iroh is on the
-    /// leader's own machine (or beside it): between it and another node, the trip is the one
-    /// of that node to the leader.
+    /// The round trip of the hand-over from `a` to `b`, as `a` measured it. A node the leader
+    /// reaches without iroh is on the leader's own machine (or beside it): between it and
+    /// another node, the trip is the one of that node to the leader.
     fn between(&self, a: &HardwareProfile, b: &HardwareProfile) -> Option<f64> {
         if beside_the_leader(a) {
             return Some(b.network_rtt_ms);
@@ -67,7 +59,9 @@ impl RingLinks {
         if beside_the_leader(b) {
             return Some(a.network_rtt_ms);
         }
-        self.pairs.get(&Self::key(&a.node_id, &b.node_id)).copied()
+        self.pairs
+            .get(&(a.node_id.clone(), b.node_id.clone()))
+            .copied()
     }
 }
 
@@ -191,7 +185,7 @@ mod tests {
     }
 
     /// The ring of the measures of 2026-12-14: the leader, a PC on its network, and two PCs
-    /// far away whose link to each other goes through a relay.
+    /// far away; the one reaches the other only through a relay, the other way is short.
     fn home_ring() -> (
         Vec<(NodeId, u32, u32, Quantization)>,
         Vec<HardwareProfile>,
@@ -210,29 +204,35 @@ mod tests {
             (id("far-b"), 37, 40, Quantization::Q2),
         ];
         let mut links = RingLinks::default();
-        links.note(&id("lan"), &id("far-a"), 140.0);
-        links.note(&id("lan"), &id("far-b"), 200.0);
-        links.note(&id("far-a"), &id("far-b"), 600.0);
-        // the other end found it shorter
-        links.note(&id("far-b"), &id("far-a"), 560.0);
+        for (from, to, rtt_ms) in [
+            ("lan", "far-a", 140.0),
+            ("far-a", "lan", 140.0),
+            ("lan", "far-b", 200.0),
+            ("far-b", "lan", 200.0),
+            ("far-a", "far-b", 600.0),
+            ("far-b", "far-a", 100.0),
+        ] {
+            links.note(&id(from), &id(to), rtt_ms);
+        }
         (ranges, profiles, links)
     }
 
-    #[test]
-    fn two_far_machines_far_from_each_other_are_kept_apart() {
-        let (ranges, profiles, links) = home_ring();
-        let (reordered, now, shortest) = shorter_ring(&ranges, &profiles, &links).unwrap();
-        // leader to lan 4, lan to far-a 140, far-a to far-b 560, back 90
-        assert_eq!(now, 0.5 + 4.0 + 140.0 + 560.0 + 90.0);
-        assert!(shortest < now * 0.8, "{shortest} against {now}");
-        let order = reordered
+    fn names(ranges: &[(NodeId, u32, u32, Quantization)]) -> Vec<&str> {
+        ranges
             .iter()
             .map(|(node, _, _, _)| node.0.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(order[0], "leader");
-        let a = order.iter().position(|node| *node == "far-a").unwrap();
-        let b = order.iter().position(|node| *node == "far-b").unwrap();
-        assert_ne!(a.abs_diff(b), 1, "{order:?}");
+            .collect()
+    }
+
+    #[test]
+    fn the_slow_direction_of_a_pair_is_avoided() {
+        let (ranges, profiles, links) = home_ring();
+        let (reordered, now, shortest) = shorter_ring(&ranges, &profiles, &links).unwrap();
+        // leader to lan 4, lan to far-a 140, far-a to far-b 600, back 90
+        assert_eq!(now, 0.5 + 4.0 + 140.0 + 600.0 + 90.0);
+        // far-b hands over to far-a the short way, then far-a to lan, lan back to the leader
+        assert_eq!(names(&reordered), ["leader", "far-b", "far-a", "lan"]);
+        assert_eq!(shortest, 0.5 + 90.0 + 100.0 + 140.0 + 4.0);
         // every node keeps its count of layers and its quantization, and the ranges follow
         let mut cursor = 0;
         for (node, start, end, quantization) in &reordered {
@@ -265,8 +265,11 @@ mod tests {
     fn a_small_saving_moves_nothing() {
         let (ranges, profiles, _) = home_ring();
         let mut links = RingLinks::default();
-        links.note(&id("lan"), &id("far-a"), 100.0);
-        links.note(&id("lan"), &id("far-b"), 100.0);
+        for from in ["lan", "far-a", "far-b"] {
+            for to in ["lan", "far-a", "far-b"] {
+                links.note(&id(from), &id(to), 100.0);
+            }
+        }
         links.note(&id("far-a"), &id("far-b"), 110.0);
         assert!(shorter_ring(&ranges, &profiles, &links).is_none());
     }

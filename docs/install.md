@@ -184,8 +184,11 @@ faster. The measure counts the next time the leader has to plan.
 Every node also measures its link to each other node the leader reaches
 through iroh: one small request every 20 seconds on a connection kept for it,
 the shortest of the last six counts, and a link is sent to the leader after
-three rounds. A pair measured from both ends keeps the shorter number. The
-node beside the leader is as far from a node as the leader is.
+three rounds. The two directions of a pair are kept apart: iroh can reach a
+machine straight from one end and only through a relay from the other (92 ms
+one way, 287 ms the other, between the two Windows PCs of the test ring), and
+a hand-over goes on the connection of the node that sends. The node beside
+the leader is as far from a node as the leader is.
 
 With these the leader adds up the round trips of one pass (leader to the
 first node, each node to the next, the last back to the leader) for every
