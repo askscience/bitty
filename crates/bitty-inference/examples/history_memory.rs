@@ -26,7 +26,9 @@ fn main() {
     let mut history = GuessHistory::new(tokens + 1000);
     let mut seed = 7u64;
     let mut next = || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         // a vocabulary of 248k with the common tokens far more frequent, as in text
         let r = (seed >> 33) as f64 / (1u64 << 31) as f64;
         (r.powi(3) * 248_000.0) as u32
@@ -50,7 +52,9 @@ fn main() {
     let looking = std::time::Instant::now();
     let mut found = 0;
     for end in 3..=text.len() {
-        found += history.propose(&text[..end], 4).map_or(0, |guess| guess.len());
+        found += history
+            .propose(&text[..end], 4)
+            .map_or(0, |guess| guess.len());
     }
     let looked = looking.elapsed() / (text.len() as u32 - 2);
     println!(

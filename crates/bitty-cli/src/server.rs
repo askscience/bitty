@@ -101,7 +101,10 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
         if data.len() > MAX_HEAD {
             return Err("headers too large".into());
         }
-        let read = stream.read(&mut chunk).await.map_err(|err| err.to_string())?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| err.to_string())?;
         if read == 0 {
             return Ok(None);
         }
@@ -131,7 +134,10 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
     }
     let mut body = data[head_end + 4..].to_vec();
     while body.len() < length {
-        let read = stream.read(&mut chunk).await.map_err(|err| err.to_string())?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| err.to_string())?;
         if read == 0 {
             return Err("the body ended early".into());
         }
@@ -165,8 +171,13 @@ async fn handle(mut stream: TcpStream, server: &Arc<Server>) -> Result<(), Strin
             .and_then(|value| value.strip_prefix("Bearer "))
             .map(str::trim);
         if given != Some(key.as_str()) {
-            return write_error(&mut stream, 401, "invalid_api_key", "a valid API key is needed")
-                .await;
+            return write_error(
+                &mut stream,
+                401,
+                "invalid_api_key",
+                "a valid API key is needed",
+            )
+            .await;
         }
     }
     let body: Value = if request.body.is_empty() {
@@ -759,7 +770,10 @@ async fn write_response(
         .write_all(head.as_bytes())
         .await
         .map_err(|err| err.to_string())?;
-    stream.write_all(body).await.map_err(|err| err.to_string())?;
+    stream
+        .write_all(body)
+        .await
+        .map_err(|err| err.to_string())?;
     stream.flush().await.map_err(|err| err.to_string())
 }
 

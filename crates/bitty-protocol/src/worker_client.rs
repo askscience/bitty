@@ -2,6 +2,7 @@ use crate::endpoint::{normalize_endpoint, validate_worker_endpoint_for_dial};
 use crate::iroh_transport::{
     self, IrohFrame, BITTY_WORKER_ALPN, DEFAULT_FRAME_LIMIT, WORKER_AWAIT_CHAIN_RESULT,
     WORKER_CLEANUP, WORKER_FORWARD_ACTIVATION, WORKER_FORWARD_CHAIN, WORKER_LOAD_SHARD,
+    WORKER_PING,
 };
 use crate::pb::worker_service_client::WorkerServiceClient;
 use crate::pb::{
@@ -114,6 +115,27 @@ impl WorkerRpcClient {
             }
         }
         Ok(())
+    }
+
+    /// The round trip of one request that asks for nothing. The first request on a new
+    /// connection also pays for the handshake, so it is not the one timed. Only iroh links
+    /// are measured: a worker reached over TCP is beside the leader.
+    pub async fn ping(&mut self) -> Result<std::time::Duration, Status> {
+        let Self::Iroh(client) = self else {
+            return Err(Status::unimplemented("a TCP worker is not measured"));
+        };
+        if client.connection.is_none() {
+            let _: crate::pb::PingResponse = client
+                .request(WORKER_PING, &crate::pb::PingRequest {})
+                .await
+                .map_err(|err| Status::unavailable(err.to_string()))?;
+        }
+        let started = std::time::Instant::now();
+        let _: crate::pb::PingResponse = client
+            .request(WORKER_PING, &crate::pb::PingRequest {})
+            .await
+            .map_err(|err| Status::unavailable(err.to_string()))?;
+        Ok(started.elapsed())
     }
 
     /// Waits on the last worker of a route for the token that is going through it.

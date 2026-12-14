@@ -193,7 +193,22 @@ message HeartbeatRequest {
   // The shortest round trip of the last heartbeats of the node, as the node measured it.
   // 0 when it has not measured any.
   double leader_rtt_ms = 8;
+  // The shortest round trip the node measured to each other worker the leader named in
+  // its heartbeat answers. The leader orders the ring with them.
+  repeated PeerRtt peer_rtts = 9;
 }
+message PeerRtt {
+  string node_id = 1;
+  double rtt_ms = 2;
+}
+// A worker another one can reach, for the measure of the link between the two.
+message PeerLink {
+  string node_id = 1;
+  string address = 2;
+}
+// Asks a worker for nothing: the answer comes back in one round trip.
+message PingRequest {}
+message PingResponse {}
 
 message HeartbeatResponse {
   bool accepted = 1;
@@ -203,6 +218,8 @@ message HeartbeatResponse {
   string order = 3;
   // As in RegisterWorkerResponse.
   repeated string relays = 4;
+  // The other workers the node should measure its link to.
+  repeated PeerLink peers = 5;
 }
 
 message TopologyUpdate {

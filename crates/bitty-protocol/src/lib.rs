@@ -568,6 +568,10 @@ pub struct Heartbeat {
     /// The shortest round trip of the last heartbeats, as the node measured it; 0 for none.
     #[serde(default)]
     pub leader_rtt_ms: f64,
+    /// The shortest round trip to each other worker the leader named, as the node measured
+    /// it; empty for none.
+    #[serde(default)]
+    pub peer_rtts: Vec<(NodeId, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +943,14 @@ impl From<&Heartbeat> for pb::HeartbeatRequest {
             holdings: heartbeat.holdings.clone(),
             report: heartbeat.report.clone(),
             leader_rtt_ms: heartbeat.leader_rtt_ms,
+            peer_rtts: heartbeat
+                .peer_rtts
+                .iter()
+                .map(|(node_id, rtt_ms)| pb::PeerRtt {
+                    node_id: node_id.0.clone(),
+                    rtt_ms: *rtt_ms,
+                })
+                .collect(),
         }
     }
 }
@@ -954,6 +966,12 @@ impl From<pb::HeartbeatRequest> for Heartbeat {
             holdings: heartbeat.holdings,
             report: heartbeat.report,
             leader_rtt_ms: heartbeat.leader_rtt_ms,
+            peer_rtts: heartbeat
+                .peer_rtts
+                .into_iter()
+                .filter(|peer| peer.rtt_ms.is_finite() && peer.rtt_ms > 0.0)
+                .map(|peer| (NodeId::new(peer.node_id), peer.rtt_ms))
+                .collect(),
         }
     }
 }

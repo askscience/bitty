@@ -359,7 +359,10 @@ impl GuessHistory {
         count: usize,
         misses: &HashMap<u64, u32>,
     ) -> Option<HistoryGuess> {
-        if count == 0 || text.len() < LONGEST_MATCH || text[text.len() - LONGEST_MATCH..].contains(&BOUNDARY) {
+        if count == 0
+            || text.len() < LONGEST_MATCH
+            || text[text.len() - LONGEST_MATCH..].contains(&BOUNDARY)
+        {
             return None;
         }
         // the longest run in the sorted places, and where it is
@@ -380,7 +383,12 @@ impl GuessHistory {
         if sorted_run == longest {
             let places = &self.sorted[range];
             let step = places.len().div_ceil(PLACES_WEIGHED).max(1);
-            follows.extend(places.iter().step_by(step).map(|place| *place as usize + longest));
+            follows.extend(
+                places
+                    .iter()
+                    .step_by(step)
+                    .map(|place| *place as usize + longest),
+            );
         }
         follows.extend(
             recent
@@ -395,7 +403,10 @@ impl GuessHistory {
             .map(|next| {
                 let answer = &self.answers[self.answer_at(next)];
                 let missed = misses.get(&answer.id).copied().unwrap_or(0);
-                (next, (1.0 + answer.score) * MISS_FADE.powi(missed.min(16) as i32))
+                (
+                    next,
+                    (1.0 + answer.score) * MISS_FADE.powi(missed.min(16) as i32),
+                )
             })
             .collect();
         let mut votes: HashMap<u32, (f32, usize)> = HashMap::new();
@@ -534,8 +545,12 @@ impl GuessHistory {
                 other => other,
             }
         };
-        let start = self.sorted.partition_point(|place| order(place) == Ordering::Less);
-        let end = self.sorted.partition_point(|place| order(place) != Ordering::Greater);
+        let start = self
+            .sorted
+            .partition_point(|place| order(place) == Ordering::Less);
+        let end = self
+            .sorted
+            .partition_point(|place| order(place) != Ordering::Greater);
         start..end
     }
 
@@ -781,7 +796,10 @@ fn sort_places(tokens: &[u32], end: usize) -> Vec<u32> {
             .cmp(run_at(tokens, b as usize + LONGEST_MATCH))
             .then(a.cmp(&b))
     };
-    if tokens.iter().any(|token| *token != BOUNDARY && *token >= 1 << BITS) {
+    if tokens
+        .iter()
+        .any(|token| *token != BOUNDARY && *token >= 1 << BITS)
+    {
         let mut places: Vec<u32> = places.map(|place| place as u32).collect();
         places.sort_unstable_by(|a, b| {
             run_at(tokens, *a as usize)
@@ -1237,7 +1255,10 @@ mod tests {
         tuning.record_pass(8, 9000.0);
         tuning.record_pass(4, 855.0);
         let four = tuning.pass_ms(4).unwrap();
-        assert!(four < 1500.0, "a pass with 4 guesses is taken to cost {four} ms");
+        assert!(
+            four < 1500.0,
+            "a pass with 4 guesses is taken to cost {four} ms"
+        );
     }
 
     #[test]
@@ -1350,7 +1371,10 @@ mod tests {
             history.add(&[50 + question, 60, 100, 101, 102], &[4, 5, 6]);
         }
         assert_eq!(history.propose(&[100, 101, 102], 2), Some(vec![4, 5]));
-        assert_eq!(history.propose(&[3, 7, 8, 9, 100, 101, 102], 2), Some(vec![1, 2]));
+        assert_eq!(
+            history.propose(&[3, 7, 8, 9, 100, 101, 102], 2),
+            Some(vec![1, 2])
+        );
     }
 
     #[test]
@@ -1391,7 +1415,9 @@ mod tests {
         let mut history = GuessHistory::new(1 << 22);
         let mut seed = 11u64;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as u32 % 5000
         };
         let mut answers = Vec::new();
@@ -1407,7 +1433,10 @@ mod tests {
         history.finish_sorting();
         assert!(history.sorted_end > SORT_IN_PLACE);
         for answer in answers.iter().step_by(97) {
-            assert_eq!(history.propose(&answer[..30], 4), Some(answer[30..34].to_vec()));
+            assert_eq!(
+                history.propose(&answer[..30], 4),
+                Some(answer[30..34].to_vec())
+            );
         }
         assert_eq!(history.propose(&late[..20], 3), Some(late[20..23].to_vec()));
     }

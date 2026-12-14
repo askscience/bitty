@@ -160,6 +160,7 @@ async fn run_network_worker(
                     holdings: String::new(),
                     report: String::new(),
                     leader_rtt_ms: 0.0,
+                    peer_rtts: Vec::new(),
                 },
                 config.token.as_deref(),
             )?)

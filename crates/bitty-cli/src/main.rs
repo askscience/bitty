@@ -14,7 +14,7 @@ use bitty_protocol::iroh_transport::{
     SCHEDULER_CLUSTER_STATUS, SCHEDULER_GENERATE, SCHEDULER_GENERATE_STREAM, SCHEDULER_HEARTBEAT,
     SCHEDULER_REGISTER_WORKER, WORKER_APPLY_TOPOLOGY, WORKER_AWAIT_CHAIN_RESULT, WORKER_CLEANUP,
     WORKER_FINAL_LOGITS, WORKER_FORWARD_ACTIVATION, WORKER_FORWARD_CHAIN, WORKER_LOAD_SHARD,
-    WORKER_SAMPLE_TOKEN,
+    WORKER_PING, WORKER_SAMPLE_TOKEN,
 };
 use bitty_protocol::pb::coordinator_service_client::CoordinatorServiceClient;
 use bitty_protocol::pb::coordinator_service_server::CoordinatorService;
@@ -1336,6 +1336,7 @@ async fn register_and_heartbeat(
                             holdings: node_holdings(config),
                             report: String::new(),
                             leader_rtt_ms: 0.0,
+                            peer_rtts: Vec::new(),
                         },
                         cluster_token,
                     ))
@@ -1747,7 +1748,11 @@ const LOST_REPORT_EVERY: Duration = Duration::from_secs(600);
 fn lost_report_urls() -> Vec<String> {
     if let Ok(url) = std::env::var("BITTY_REPORT_URL") {
         let url = url.trim().to_string();
-        return if url.is_empty() || url == "0" { Vec::new() } else { vec![url] };
+        return if url.is_empty() || url == "0" {
+            Vec::new()
+        } else {
+            vec![url]
+        };
     }
     known_cluster_relays()
         .iter()
@@ -1905,7 +1910,8 @@ impl RemoteScheduler {
                 invite,
                 misses,
             } => {
-                Self::iroh_request(client, invite, misses, SCHEDULER_REGISTER_WORKER, &request).await
+                Self::iroh_request(client, invite, misses, SCHEDULER_REGISTER_WORKER, &request)
+                    .await
             }
         }
     }
@@ -1932,10 +1938,134 @@ impl RemoteScheduler {
                 client,
                 invite,
                 misses,
-            } => {
-                Self::iroh_request(client, invite, misses, SCHEDULER_HEARTBEAT, &request).await
+            } => Self::iroh_request(client, invite, misses, SCHEDULER_HEARTBEAT, &request).await,
+        }
+    }
+}
+
+impl RemoteScheduler {
+    /// The cluster token this node speaks to the leader with; the other workers take it too.
+    fn cluster_token(&self) -> String {
+        match self {
+            Self::Tcp { token, .. } => token.clone(),
+            Self::Iroh { client, .. } => client.token.clone(),
+        }
+    }
+}
+
+/// How far this node is from each other worker the leader named, measured by a task of its
+/// own so a slow link never holds up a heartbeat. The leader orders the ring with these.
+#[derive(Clone, Default)]
+struct PeerLinks(
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, (String, std::collections::VecDeque<f64>)>,
+        >,
+    >,
+);
+
+impl PeerLinks {
+    /// The round trips kept for each worker; the shortest of them is the one sent.
+    const KEPT: usize = 6;
+    /// Rounds a link needs before it is sent: the first ones can carry a relay that was
+    /// still finding its way.
+    const ROUNDS_BEFORE_SENT: usize = 3;
+    /// The pause between two rounds of measures.
+    const ROUND: Duration = Duration::from_secs(20);
+    /// A worker that takes longer than this to answer counts as not measured this round. It
+    /// covers the first connection too, which through a relay was seen to take 11 s.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The workers to measure, as the leader named them in its last answer. A worker that
+    /// keeps its address keeps what was measured.
+    fn set_peers(&self, peers: &[bitty_protocol::pb::PeerLink]) {
+        let mut links = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        links.retain(|node, (address, _)| {
+            peers
+                .iter()
+                .any(|peer| &peer.node_id == node && &peer.address == address)
+        });
+        for peer in peers {
+            links
+                .entry(peer.node_id.clone())
+                .or_insert_with(|| (peer.address.clone(), Default::default()));
+        }
+    }
+
+    fn rtts(&self) -> Vec<bitty_protocol::pb::PeerRtt> {
+        let links = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        links
+            .iter()
+            .filter(|(_, (_, rtts))| rtts.len() >= Self::ROUNDS_BEFORE_SENT)
+            .filter_map(|(node, (_, rtts))| {
+                let rtt_ms = rtts.iter().copied().reduce(f64::min)?;
+                Some(bitty_protocol::pb::PeerRtt {
+                    node_id: node.clone(),
+                    rtt_ms,
+                })
+            })
+            .collect()
+    }
+
+    fn note(&self, node: &str, address: &str, rtt_ms: f64) {
+        let mut links = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((known, rtts)) = links.get_mut(node) {
+            if known == address {
+                if rtts.len() == Self::KEPT {
+                    rtts.pop_front();
+                }
+                rtts.push_back(rtt_ms.max(0.01));
             }
         }
+    }
+
+    /// Measures every named worker once a round, for as long as the node runs.
+    fn spawn(&self, cluster_token: String) {
+        let links = self.clone();
+        tokio::spawn(async move {
+            let mut clients: std::collections::HashMap<
+                String,
+                bitty_protocol::worker_client::WorkerRpcClient,
+            > = std::collections::HashMap::new();
+            loop {
+                sleep(Self::ROUND).await;
+                let Some(endpoint) = NODE_ENDPOINT.get().cloned() else {
+                    continue;
+                };
+                let peers = {
+                    let links = links.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                    links
+                        .iter()
+                        .map(|(node, (address, _))| (node.clone(), address.clone()))
+                        .collect::<Vec<_>>()
+                };
+                clients.retain(|address, _| peers.iter().any(|(_, known)| known == address));
+                for (node, address) in peers {
+                    let client = match clients.entry(address.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            match bitty_protocol::worker_client::connect_worker(
+                                &address,
+                                Some(endpoint.clone()),
+                                Some(cluster_token.clone()),
+                            )
+                            .await
+                            {
+                                Ok(client) => entry.insert(client),
+                                Err(_) => continue,
+                            }
+                        }
+                    };
+                    match tokio::time::timeout(Self::TIMEOUT, client.ping()).await {
+                        Ok(Ok(rtt)) => links.note(&node, &address, rtt.as_secs_f64() * 1000.0),
+                        // a new connection next round
+                        _ => {
+                            clients.remove(&address);
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -2001,6 +2131,10 @@ async fn stay_registered(
     let mut lost_since: Option<std::time::Instant> = None;
     let mut last_report: Option<std::time::Instant> = None;
     let measure = std::env::var_os("BITTY_NETWORK_RTT_MS").is_none();
+    let peer_links = PeerLinks::default();
+    if measure {
+        peer_links.spawn(scheduler.cluster_token());
+    }
     loop {
         let mut measured = profile.clone();
         if measure {
@@ -2079,6 +2213,7 @@ async fn stay_registered(
                     } else {
                         0.0
                     },
+                    peer_rtts: peer_links.rtts(),
                 })
                 .await;
             if response.is_ok() {
@@ -2088,6 +2223,7 @@ async fn stay_registered(
                 Ok(response) if response.accepted => {
                     failures = 0;
                     use_relays(&response.relays).await;
+                    peer_links.set_peers(&response.peers);
                     match response.order.as_str() {
                         "" => {}
                         "logs" => report = node_report(config),
@@ -2297,9 +2433,13 @@ impl ApiBackend {
         match self {
             Self::Iroh(client) => {
                 let streamed = client
-                    .request_stream(SCHEDULER_GENERATE_STREAM, &request, |response: GenerateResponse| {
-                        response.tokens.into_iter().for_each(&mut each)
-                    })
+                    .request_stream(
+                        SCHEDULER_GENERATE_STREAM,
+                        &request,
+                        |response: GenerateResponse| {
+                            response.tokens.into_iter().for_each(&mut each)
+                        },
+                    )
                     .await
                     .map_err(|err| err.to_string())?;
                 if !streamed {
@@ -3297,10 +3437,7 @@ async fn start_iroh_node(data_dir: &PathBuf) -> Result<IrohNode, Box<dyn std::er
             "bitty: this node starts behind the cluster relay {}",
             cluster[0]
         );
-        let map: iroh::RelayMap = cluster
-            .iter()
-            .map(cluster_relay_config)
-            .collect();
+        let map: iroh::RelayMap = cluster.iter().map(cluster_relay_config).collect();
         builder = builder.relay_mode(iroh::RelayMode::Custom(map));
     } else if let Some(relay) = nearest {
         builder = builder.relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay)));
@@ -3856,6 +3993,7 @@ async fn handle_worker_frame(
                 .await?;
             IrohFrame::message(WORKER_AWAIT_CHAIN_RESULT, "", &response.into_inner())
         }
+        WORKER_PING => IrohFrame::message(WORKER_PING, "", &bitty_protocol::pb::PingResponse {}),
         _ => return Err(format!("unknown worker op {}", frame.op).into()),
     };
     Ok(response)

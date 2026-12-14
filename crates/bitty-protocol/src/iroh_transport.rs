@@ -24,6 +24,7 @@ pub const WORKER_CLEANUP: u8 = 5;
 pub const WORKER_SAMPLE_TOKEN: u8 = 6;
 pub const WORKER_FORWARD_CHAIN: u8 = 7;
 pub const WORKER_AWAIT_CHAIN_RESULT: u8 = 8;
+pub const WORKER_PING: u8 = 9;
 pub const ERROR_OP: u8 = 255;
 
 pub const DEFAULT_FRAME_LIMIT: usize = 64 * 1024 * 1024;

@@ -179,6 +179,27 @@ nodes that sit beside each other are still counted as two far trips.
 A plan that holds is kept: a node is not moved because its link got slower or
 faster. The measure counts the next time the leader has to plan.
 
+### The order of the ring
+
+Every node also measures its link to each other node the leader reaches
+through iroh: one small request every 20 seconds on a connection kept for it,
+the shortest of the last six counts, and a link is sent to the leader after
+three rounds. A pair measured from both ends keeps the shorter number. The
+node beside the leader is as far from a node as the leader is.
+
+With these the leader adds up the round trips of one pass (leader to the
+first node, each node to the next, the last back to the leader) for every
+order of the nodes after the first, and takes the shortest. It changes the
+order of a kept plan only when that saves at least 20% of the trips and at
+least 30 ms a pass, and not more than once in 30 minutes: each node keeps its
+count of layers and its quantization, but the ranges move, so nodes fetch
+other layers. The log of the leader says `the ring takes a shorter order`,
+with the trips before and after. Nothing moves while a link is not measured.
+
+This is for far machines that are also far from each other: two home PCs in
+different countries were seen to hand a token to each other in 250 to 370 ms
+through a relay, more than all the layers of the pass.
+
 ### How many layers a machine gets
 
 The layers are shared in proportion to speed, inside what the memory and the

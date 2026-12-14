@@ -256,7 +256,10 @@ mod tests {
             })
         };
         for _ in 0..300 {
-            assert_eq!(BittySettings::load(dir.clone()).active_cluster, "iroh://example");
+            assert_eq!(
+                BittySettings::load(dir.clone()).active_cluster,
+                "iroh://example"
+            );
         }
         writer.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

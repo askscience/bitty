@@ -19,6 +19,8 @@ pub struct RegisteredNode {
     pub activation_bytes_per_second: u64,
     pub backend_type: String,
     pub health: NodeHealth,
+    /// The round trips the node measured to the other workers, by their names.
+    pub peer_rtts: HashMap<NodeId, f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,6 +60,7 @@ impl Registry {
                 activation_bytes_per_second: 0,
                 backend_type,
                 health: NodeHealth::Healthy,
+                peer_rtts: HashMap::new(),
             },
         );
     }
@@ -74,6 +77,9 @@ impl Registry {
         // what the node measured counts more than what it guessed when it registered
         if heartbeat.leader_rtt_ms > 0.0 {
             node.profile.network_rtt_ms = heartbeat.leader_rtt_ms;
+        }
+        if !heartbeat.peer_rtts.is_empty() {
+            node.peer_rtts = heartbeat.peer_rtts.into_iter().collect();
         }
         if !heartbeat.backend_type.is_empty() {
             node.backend_type = heartbeat.backend_type.clone();
@@ -122,6 +128,34 @@ impl Registry {
             node.profile.available_ram_mb = memory_mb.clamp(1, node.profile.ram_mb.max(1));
         }
         false
+    }
+
+    /// The workers `node` can measure its links to: the others the leader reaches through
+    /// iroh. One beside the leader is as far from it as the leader.
+    pub fn peer_links(&self, node: &NodeId) -> Vec<bitty_protocol::pb::PeerLink> {
+        let mut links = self
+            .nodes
+            .values()
+            .filter(|other| &other.profile.node_id != node)
+            .filter(|other| other.profile.worker_endpoint.starts_with("iroh://"))
+            .map(|other| bitty_protocol::pb::PeerLink {
+                node_id: other.profile.node_id.0.clone(),
+                address: other.profile.worker_endpoint.clone(),
+            })
+            .collect::<Vec<_>>();
+        links.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        links
+    }
+
+    /// What every node measured to the others, for the order of the ring.
+    pub fn ring_links(&self) -> crate::scheduler::RingLinks {
+        let mut links = crate::scheduler::RingLinks::default();
+        for node in self.nodes.values() {
+            for (other, rtt_ms) in &node.peer_rtts {
+                links.note(&node.profile.node_id, other, *rtt_ms);
+            }
+        }
+        links
     }
 
     pub fn profiles(&self) -> Vec<HardwareProfile> {

@@ -88,6 +88,9 @@ pub struct NetworkCoordinator {
     guess_tuning: Arc<std::sync::Mutex<GuessTuning>>,
     /// The plan in use. It is kept while it holds, also across a restart of the leader.
     plan: Arc<Mutex<KeptPlan>>,
+    /// When the order of the ring was last changed for shorter trips: it moves layers, so
+    /// not more than once in `RING_ORDER_PAUSE`.
+    ring_reordered: Arc<std::sync::Mutex<Option<Instant>>>,
     /// The model as the nodes can fetch it, told to each node that registers.
     model_name: Option<String>,
     /// What each node last said it holds, and when that was logged.
@@ -178,7 +181,6 @@ struct KeptConversation {
     used: Instant,
 }
 
-
 /// Whether a worker failed because it does not hold the state of the request: it restarted,
 /// or its engine pushed the session out for others.
 fn lost_state(message: &str) -> bool {
@@ -232,6 +234,9 @@ fn holdings_kind(holdings: &str) -> String {
 }
 
 /// The ranges of the last plan, and the file they are written to.
+/// The least time between two changes of the order of the ring.
+const RING_ORDER_PAUSE: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Debug)]
 struct KeptPlan {
     /// Node, layers and the quantization the node loads them in.
@@ -239,6 +244,28 @@ struct KeptPlan {
     file: Option<PathBuf>,
     /// Until then a node of the plan that is missing is waited for.
     wait_until: Instant,
+}
+
+/// Keeps `ranges` as the plan, in its file too, when they changed.
+fn remember_ranges(plan: &mut KeptPlan, ranges: Vec<(NodeId, u32, u32, Quantization)>) {
+    if ranges == plan.ranges {
+        return;
+    }
+    if let Some(file) = &plan.file {
+        let text = ranges
+            .iter()
+            .map(|(node, start, end, quantization)| {
+                format!("{} {start} {end} {}\n", node.0, quantization.as_str())
+            })
+            .collect::<String>();
+        if let Err(err) = std::fs::write(file, text) {
+            eprintln!(
+                "bitty-coordinator: the plan was not written to {}: {err}",
+                file.display()
+            );
+        }
+    }
+    plan.ranges = ranges;
 }
 
 /// A node id as part of a file name.
@@ -504,6 +531,7 @@ impl NetworkCoordinator {
             head: Arc::default(),
             head_file: Arc::default(),
             link_rtts: Arc::default(),
+            ring_reordered: Arc::default(),
             conversations: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
@@ -1144,26 +1172,86 @@ impl NetworkCoordinator {
         }
     }
 
-    async fn planned_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {
-        let mut profiles = self.registry.lock().await.profiles();
-        if profiles.is_empty() {
-            return Ok(Vec::new());
-        }
-        {
-            let rtts = self.link_rtts.lock().unwrap_or_else(|poison| poison.into_inner());
-            for profile in &mut profiles {
-                if let Some(rtt) = rtts.get(&profile.node_id) {
-                    profile.network_rtt_ms = *rtt;
-                }
-            }
-        }
-
-        let started = Instant::now();
-        let halda = Halda::new(SchedulerConfig {
+    fn halda(&self) -> Halda {
+        Halda::new(SchedulerConfig {
             low_quantizations: self.low_quantizations.clone(),
             first_stage_layers: self.first_stage_layers,
             ..SchedulerConfig::default()
-        });
+        })
+    }
+
+    /// The profiles of the workers, with the round trips the tokens found.
+    async fn measured_profiles(&self) -> Vec<HardwareProfile> {
+        let mut profiles = self.registry.lock().await.profiles();
+        let rtts = self
+            .link_rtts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for profile in &mut profiles {
+            if let Some(rtt) = rtts.get(&profile.node_id) {
+                profile.network_rtt_ms = *rtt;
+            }
+        }
+        profiles
+    }
+
+    /// Puts the nodes of the plan in the order with the shortest trips between neighbours,
+    /// once the nodes have measured their links to each other. Each node keeps its count of
+    /// layers; the ranges move, so the nodes fetch other layers, and a new epoch makes the
+    /// leader prepare them. Not more than once in `RING_ORDER_PAUSE`.
+    async fn order_ring_by_links(&self) {
+        {
+            let last = self
+                .ring_reordered
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if last.is_some_and(|at| at.elapsed() < RING_ORDER_PAUSE) {
+                return;
+            }
+        }
+        let profiles = self.measured_profiles().await;
+        let links = self.registry.lock().await.ring_links();
+        let mut plan = self.plan.lock().await;
+        let Some((ranges, now, shortest)) =
+            crate::scheduler::shorter_ring(&plan.ranges, &profiles, &links)
+        else {
+            return;
+        };
+        if let Err(err) = self.halda().keep(&ranges, &profiles, &self.layers) {
+            println!("a shorter order of the ring does not fit its machines: {err}");
+            *self
+                .ring_reordered
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+            return;
+        }
+        println!(
+            "the ring takes a shorter order: {:.0} ms of round trips for a pass instead of {:.0}: {}",
+            shortest,
+            now,
+            ranges
+                .iter()
+                .map(|(node, start, end, _)| format!("{} {start}..{end}", node.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        remember_ranges(&mut plan, ranges);
+        drop(plan);
+        *self
+            .ring_reordered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        self.advance_epoch().await;
+    }
+
+    async fn planned_assignments(&self) -> Result<Vec<bitty_protocol::LayerAssignment>, Status> {
+        let profiles = self.measured_profiles().await;
+        if profiles.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let started = Instant::now();
+        let halda = self.halda();
         let fresh = halda.assign(&profiles, &self.layers);
         record_halda_run(started.elapsed().as_secs_f64() * 1000.0);
 
@@ -1218,23 +1306,7 @@ impl NetworkCoordinator {
                 )
             })
             .collect::<Vec<_>>();
-        if ranges != plan.ranges {
-            if let Some(file) = &plan.file {
-                let text = ranges
-                    .iter()
-                    .map(|(node, start, end, quantization)| {
-                        format!("{} {start} {end} {}\n", node.0, quantization.as_str())
-                    })
-                    .collect::<String>();
-                if let Err(err) = std::fs::write(file, text) {
-                    eprintln!(
-                        "bitty-coordinator: the plan was not written to {}: {err}",
-                        file.display()
-                    );
-                }
-            }
-            plan.ranges = ranges;
-        }
+        remember_ranges(&mut plan, ranges);
         Ok(assignments)
     }
 
@@ -1852,9 +1924,13 @@ impl NetworkCoordinator {
             // one: a guess goes with one certain token, not with the prompt.
             // The MTP head guesses better than a small model: where it answered, even with
             // guesses not worth sending, the draft is left to the pipeline.
-            if let (Some(model), 1, false, true, true) =
-                (&draft, pending.len(), pipeline, guesses.is_empty(), mtp_ready.is_empty())
-            {
+            if let (Some(model), 1, false, true, true) = (
+                &draft,
+                pending.len(),
+                pipeline,
+                guesses.is_empty(),
+                mtp_ready.is_empty(),
+            ) {
                 let count =
                     draft_tokens.min((max_new_tokens - produced).saturating_sub(1) as usize);
                 let (model, codec) = (model.clone(), codec.clone());
@@ -1910,7 +1986,10 @@ impl NetworkCoordinator {
             // in the text and its tokens, for the head.
             let prompt_parts: Option<Vec<(ActivationTensor, u32, Vec<u32>)>> = prefill_piece()
                 .filter(|piece| {
-                    step == 0 && fed == 0 && guesses.is_empty() && route.is_some()
+                    step == 0
+                        && fed == 0
+                        && guesses.is_empty()
+                        && route.is_some()
                         && pending.len() >= 2 * piece
                 })
                 .map(|piece| {
@@ -1918,7 +1997,11 @@ impl NetworkCoordinator {
                         .chunks(piece)
                         .enumerate()
                         .map(|(index, ids)| {
-                            let key = if index == 0 { 0 } else { PREFILL_KEYS + index as u32 };
+                            let key = if index == 0 {
+                                0
+                            } else {
+                                PREFILL_KEYS + index as u32
+                            };
                             let mut part = ActivationTensor::new(
                                 run_id.clone(),
                                 key,
@@ -2420,7 +2503,10 @@ impl NetworkCoordinator {
         }
 
         {
-            let mut rtts = self.link_rtts.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut rtts = self
+                .link_rtts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             for (assignment, client) in assignments.iter().zip(&worker_clients) {
                 if let Some(rtt) = client.link_rtt_ms() {
                     rtts.insert(assignment.node_id.clone(), rtt);
@@ -2888,18 +2974,32 @@ impl CoordinatorService for NetworkCoordinator {
         self.note_holdings(&heartbeat).await;
         self.save_report(&heartbeat);
         let node_id = heartbeat.node_id.clone();
-        let accepted = self.registry.lock().await.heartbeat(heartbeat);
+        let measured_peers = !heartbeat.peer_rtts.is_empty();
+        let (accepted, peers) = {
+            let mut registry = self.registry.lock().await;
+            let accepted = registry.heartbeat(heartbeat);
+            let peers = if accepted {
+                registry.peer_links(&node_id)
+            } else {
+                Vec::new()
+            };
+            (accepted, peers)
+        };
         let order = if accepted {
             self.next_order(&node_id).await
         } else {
             String::new()
         };
+        if accepted && measured_peers {
+            self.order_ring_by_links().await;
+        }
 
         Ok(Response::new(HeartbeatResponse {
             accepted,
             topology_epoch: self.epoch().await,
             order,
             relays: cluster_relays(),
+            peers,
         }))
     }
 
@@ -3044,7 +3144,10 @@ mod tests {
 
     #[test]
     fn the_whole_answer_fills_what_the_context_leaves() {
-        assert_eq!(answer_room(100) as usize, REQUEST_CONTEXT - 100 - GUESS_ROOM);
+        assert_eq!(
+            answer_room(100) as usize,
+            REQUEST_CONTEXT - 100 - GUESS_ROOM
+        );
         assert_eq!(answer_room(REQUEST_CONTEXT), 1);
     }
 

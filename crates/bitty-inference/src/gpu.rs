@@ -437,7 +437,10 @@ pub fn layers_that_fit(
 /// Whether the range has routed experts (`*_exps` tensors): a mixture of experts.
 pub fn moe_layers_present(tensors: &[TensorMetadata], start: u32, end: u32) -> bool {
     tensors.iter().any(|tensor| {
-        tensor.layer_id.is_some_and(|layer| layer >= start && layer < end) && is_expert(tensor)
+        tensor
+            .layer_id
+            .is_some_and(|layer| layer >= start && layer < end)
+            && is_expert(tensor)
     })
 }
 
@@ -642,8 +645,16 @@ mod tests {
     fn moe() -> Vec<TensorMetadata> {
         let mut tensors = vec![tensor("output.weight", None, 50)];
         for layer in 0..4 {
-            tensors.push(tensor(&format!("blk.{layer}.attn_qkv.weight"), Some(layer), 10));
-            tensors.push(tensor(&format!("blk.{layer}.ffn_up_exps.weight"), Some(layer), 100));
+            tensors.push(tensor(
+                &format!("blk.{layer}.attn_qkv.weight"),
+                Some(layer),
+                10,
+            ));
+            tensors.push(tensor(
+                &format!("blk.{layer}.ffn_up_exps.weight"),
+                Some(layer),
+                100,
+            ));
         }
         tensors
     }
@@ -655,14 +666,20 @@ mod tests {
         assert!(!moe_layers_present(&model(), 0, 8));
         // a middle stage: the dense weights of both layers, no room for experts
         let fit = dense_layers_that_fit(&tensors, 1, 3, 4, 25);
-        assert_eq!((fit.layers, fit.output, fit.experts, fit.bytes), (2, false, 0, 20));
+        assert_eq!(
+            (fit.layers, fit.output, fit.experts, fit.bytes),
+            (2, false, 0, 20)
+        );
         // room for the experts of one layer, the top one
         let fit = dense_layers_that_fit(&tensors, 1, 3, 4, 200);
         assert_eq!((fit.layers, fit.experts, fit.bytes), (2, 1, 120));
         // the final stage: output first
         let fit = dense_layers_that_fit(&tensors, 2, 4, 4, 65);
         assert_eq!((fit.layers, fit.output, fit.experts), (1, true, 0));
-        assert_eq!(dense_layers_that_fit(&tensors, 2, 4, 4, 40), DenseFit::default());
+        assert_eq!(
+            dense_layers_that_fit(&tensors, 2, 4, 4, 40),
+            DenseFit::default()
+        );
     }
 
     #[test]

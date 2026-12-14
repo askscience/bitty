@@ -688,7 +688,9 @@ mod tests {
             linked(cpu_node(2, 8, 6), 3.0),
             linked(cpu_node(3, 32, 6), 180.0),
         ];
-        let assignments = Halda::new(SchedulerConfig::default()).assign(&nodes, &big_layers()).unwrap();
+        let assignments = Halda::new(SchedulerConfig::default())
+            .assign(&nodes, &big_layers())
+            .unwrap();
         let order: Vec<f64> = assignments
             .iter()
             .map(|assignment| {
@@ -699,8 +701,14 @@ mod tests {
                     .network_rtt_ms
             })
             .collect();
-        let far_from = order.iter().position(|rtt| *rtt >= NEAR_MS).unwrap_or(order.len());
-        assert!(order[far_from..].iter().all(|rtt| *rtt >= NEAR_MS), "{order:?}");
+        let far_from = order
+            .iter()
+            .position(|rtt| *rtt >= NEAR_MS)
+            .unwrap_or(order.len());
+        assert!(
+            order[far_from..].iter().all(|rtt| *rtt >= NEAR_MS),
+            "{order:?}"
+        );
     }
 
     #[test]

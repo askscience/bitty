@@ -10,7 +10,13 @@ use std::path::PathBuf;
 
 const PIECE: usize = 256;
 
-fn config(engine: &PathBuf, model: &PathBuf, start: u32, end: u32, sessions: u32) -> StageProcessConfig {
+fn config(
+    engine: &PathBuf,
+    model: &PathBuf,
+    start: u32,
+    end: u32,
+    sessions: u32,
+) -> StageProcessConfig {
     StageProcessConfig {
         engine: engine.clone(),
         model: model.clone(),
@@ -31,11 +37,18 @@ fn config(engine: &PathBuf, model: &PathBuf, start: u32, end: u32, sessions: u32
 
 fn best_tokens(output: StageOutput) -> Vec<u32> {
     match output {
-        StageOutput::TopLogitRows(payload) => bitty_inference::sampling::decode_top_logit_rows(&payload)
-            .expect("rows")
-            .iter()
-            .map(|row| row.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap().0)
-            .collect(),
+        StageOutput::TopLogitRows(payload) => {
+            bitty_inference::sampling::decode_top_logit_rows(&payload)
+                .expect("rows")
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                        .unwrap()
+                        .0
+                })
+                .collect()
+        }
         _ => panic!("expected rows"),
     }
 }
@@ -47,7 +60,10 @@ fn roundtrip(values: &[f32], bits: usize) -> Vec<f32> {
         _ => unreachable!(),
     };
     let bytes = hidden_to_f32(dtype, &f32_to_bits(values, bits)).expect("decode");
-    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 /// Bytes per token of a block code with `bits` for `values` numbers.
@@ -62,7 +78,13 @@ struct Variant {
 }
 
 /// One stream sent whole, the others as their difference from it, each with its own bits.
-fn delta(rows: &[f32], width: usize, streams: usize, base_bits: usize, rest_bits: usize) -> Vec<f32> {
+fn delta(
+    rows: &[f32],
+    width: usize,
+    streams: usize,
+    base_bits: usize,
+    rest_bits: usize,
+) -> Vec<f32> {
     let stream = width / streams;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows.chunks_exact(width) {
@@ -79,7 +101,13 @@ fn delta(rows: &[f32], width: usize, streams: usize, base_bits: usize, rest_bits
 }
 
 /// The mean of the streams, then each stream as its difference from the mean.
-fn around_mean(rows: &[f32], width: usize, streams: usize, mean_bits: usize, rest_bits: usize) -> Vec<f32> {
+fn around_mean(
+    rows: &[f32],
+    width: usize,
+    streams: usize,
+    mean_bits: usize,
+    rest_bits: usize,
+) -> Vec<f32> {
     let stream = width / streams;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows.chunks_exact(width) {
@@ -120,17 +148,42 @@ fn main() {
     drop(vocab);
 
     let variants: Vec<Variant> = vec![
-        Variant { name: "q3 (today)", bytes: 0, encode: Box::new(|r, _, _| roundtrip(r, 3)) },
-        Variant { name: "q2", bytes: 0, encode: Box::new(|r, _, _| roundtrip(r, 2)) },
-        Variant { name: "first stream q3, differences q3", bytes: 0, encode: Box::new(|r, w, s| delta(r, w, s, 3, 3)) },
-        Variant { name: "first stream q3, differences q2", bytes: 0, encode: Box::new(|r, w, s| delta(r, w, s, 3, 2)) },
-        Variant { name: "mean q3, differences q3 (one less)", bytes: 0, encode: Box::new(|r, w, s| around_mean(r, w, s, 3, 3)) },
-        Variant { name: "mean q3, differences q2 (one less)", bytes: 0, encode: Box::new(|r, w, s| around_mean(r, w, s, 3, 2)) },
+        Variant {
+            name: "q3 (today)",
+            bytes: 0,
+            encode: Box::new(|r, _, _| roundtrip(r, 3)),
+        },
+        Variant {
+            name: "q2",
+            bytes: 0,
+            encode: Box::new(|r, _, _| roundtrip(r, 2)),
+        },
+        Variant {
+            name: "first stream q3, differences q3",
+            bytes: 0,
+            encode: Box::new(|r, w, s| delta(r, w, s, 3, 3)),
+        },
+        Variant {
+            name: "first stream q3, differences q2",
+            bytes: 0,
+            encode: Box::new(|r, w, s| delta(r, w, s, 3, 2)),
+        },
+        Variant {
+            name: "mean q3, differences q3 (one less)",
+            bytes: 0,
+            encode: Box::new(|r, w, s| around_mean(r, w, s, 3, 3)),
+        },
+        Variant {
+            name: "mean q3, differences q2 (one less)",
+            bytes: 0,
+            encode: Box::new(|r, w, s| around_mean(r, w, s, 3, 2)),
+        },
     ];
 
     let mut first = StageProcess::spawn(&config(&engine, &model, 0, cut, 1)).expect("first");
     let sessions = variants.len() as u32 + 2;
-    let mut rest = StageProcess::spawn(&config(&engine, &model, cut, layers, sessions)).expect("rest");
+    let mut rest =
+        StageProcess::spawn(&config(&engine, &model, cut, layers, sessions)).expect("rest");
     let mut same = vec![0usize; variants.len()];
     let mut total = 0usize;
     let mut width = 0usize;
@@ -141,7 +194,10 @@ fn main() {
     let mut sum_rows = 0usize;
     for (index, piece) in tokens.chunks(PIECE).enumerate() {
         let position = (index * PIECE) as u32;
-        let hidden = match first.decode_tokens(1, position, piece, true).expect("first") {
+        let hidden = match first
+            .decode_tokens(1, position, piece, true)
+            .expect("first")
+        {
             StageOutput::Hidden(values) => values,
             _ => panic!("no hidden state"),
         };
@@ -153,21 +209,42 @@ fn main() {
             base_norm += bn;
             for s in 0..streams {
                 let part = &row[s * stream..(s + 1) * stream];
-                let dot: f64 = part.iter().zip(base).map(|(a, b)| *a as f64 * *b as f64).sum();
+                let dot: f64 = part
+                    .iter()
+                    .zip(base)
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum();
                 let pn: f64 = part.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
                 cosines[s] += dot / (pn * bn).max(1e-12);
                 if s > 0 {
-                    diff_norm += part.iter().zip(base).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt() / (streams - 1) as f64;
+                    diff_norm += part
+                        .iter()
+                        .zip(base)
+                        .map(|(a, b)| ((a - b) as f64).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                        / (streams - 1) as f64;
                 }
             }
             sum_rows += 1;
         }
-        let bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let bytes = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
         let n = piece.len() as u32;
-        let wanted = best_tokens(rest.decode_hidden(1, position, n, &bytes(&hidden), true).expect("exact"));
+        let wanted = best_tokens(
+            rest.decode_hidden(1, position, n, &bytes(&hidden), true)
+                .expect("exact"),
+        );
         for (k, variant) in variants.iter().enumerate() {
             let coded = (variant.encode)(&hidden, width, streams);
-            let got = best_tokens(rest.decode_hidden(k as u64 + 2, position, n, &bytes(&coded), true).expect("coded"));
+            let got = best_tokens(
+                rest.decode_hidden(k as u64 + 2, position, n, &bytes(&coded), true)
+                    .expect("coded"),
+            );
             same[k] += wanted.iter().zip(&got).filter(|(a, b)| a == b).count();
         }
         total += piece.len();
@@ -177,7 +254,11 @@ fn main() {
     println!("cut at layer {cut}, {total} tokens, rows of {width} = {streams} streams of {stream}");
     println!(
         "streams against the first: cosine {}; a difference is {:.2} of the first stream's size",
-        cosines.iter().map(|c| format!("{:.3}", c / sum_rows as f64)).collect::<Vec<_>>().join(" "),
+        cosines
+            .iter()
+            .map(|c| format!("{:.3}", c / sum_rows as f64))
+            .collect::<Vec<_>>()
+            .join(" "),
         diff_norm / base_norm
     );
     let q3 = bytes_for(width, 3);
@@ -187,8 +268,16 @@ fn main() {
             1 => bytes_for(width, 2),
             2 | 4 => {
                 let base = bytes_for(stream, 3);
-                let rest = if k == 2 { (streams - 1) * bytes_for(stream, 3) } else { (streams - 1) * bytes_for(stream, 3) };
-                if k == 4 { base + (streams - 1) * bytes_for(stream, 3) - 0 } else { base + rest }
+                let rest = if k == 2 {
+                    (streams - 1) * bytes_for(stream, 3)
+                } else {
+                    (streams - 1) * bytes_for(stream, 3)
+                };
+                if k == 4 {
+                    base + (streams - 1) * bytes_for(stream, 3) - 0
+                } else {
+                    base + rest
+                }
             }
             3 => bytes_for(stream, 3) + (streams - 1) * bytes_for(stream, 2),
             5 => bytes_for(stream, 3) + (streams - 1) * bytes_for(stream, 2),

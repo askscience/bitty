@@ -688,6 +688,7 @@ where
             topology_epoch: update.topology_epoch,
             order: String::new(),
             relays: Vec::new(),
+            peers: Vec::new(),
         }))
     }
 

@@ -7,8 +7,8 @@
 //! made-up activations.
 
 use crate::gpu::{
-    find_gpu_engine, gpu_is_faster, gpu_lock, gpu_mode, layers_that_fit, dense_layers_that_fit, warm_engine, moe_layers_present, probe_gpu_engine,
-    time_engine, GpuMode,
+    dense_layers_that_fit, find_gpu_engine, gpu_is_faster, gpu_lock, gpu_mode, layers_that_fit,
+    moe_layers_present, probe_gpu_engine, time_engine, warm_engine, GpuMode,
 };
 use crate::stage_process::{
     find_stage_engine, StageOutput, StageProcess, StageProcessConfig, StageProcessError,
@@ -594,7 +594,6 @@ impl StageExecutor {
         engine.head_elsewhere = range.head_elsewhere;
         Ok(())
     }
-
 
     /// Starts the engine for `range` on `model`, the file it opens: on a graphics card when
     /// that was asked for, or when bitty may choose and the card proves faster than the

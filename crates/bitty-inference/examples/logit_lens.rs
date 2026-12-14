@@ -72,13 +72,25 @@ fn main() {
         let started = std::time::Instant::now();
         for (index, piece) in tokens.chunks(PIECE).enumerate() {
             let position = (index * PIECE) as u32;
-            let hidden = match first.decode_tokens(1, position, piece, true).expect("first decode") {
+            let hidden = match first
+                .decode_tokens(1, position, piece, true)
+                .expect("first decode")
+            {
                 StageOutput::Hidden(values) => values,
                 _ => panic!("the first stage gave no hidden state"),
             };
-            let bytes: Vec<u8> = hidden.iter().flat_map(|value| value.to_le_bytes()).collect();
-            let whole = rows(rest.decode_hidden(1, position, piece.len() as u32, &bytes, true).expect("rest"));
-            let early = rows(lens.decode_hidden(1, position, piece.len() as u32, &bytes, true).expect("lens"));
+            let bytes: Vec<u8> = hidden
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let whole = rows(
+                rest.decode_hidden(1, position, piece.len() as u32, &bytes, true)
+                    .expect("rest"),
+            );
+            let early = rows(
+                lens.decode_hidden(1, position, piece.len() as u32, &bytes, true)
+                    .expect("lens"),
+            );
             for (whole, early) in whole.iter().zip(&early) {
                 let (wanted, _) = best(whole);
                 let (guess, probability) = best(early);
