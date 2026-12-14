@@ -111,6 +111,10 @@ pub struct StageProcessConfig {
     pub threads: u32,
     /// llama.cpp's count: layers from the top of the whole model; 0 keeps everything on the CPU.
     pub gpu_layers: u32,
+    /// With `gpu_layers`, keeps the routed experts of a mixture-of-experts model on the CPU
+    /// (`--cpu-moe`) except those of the top `k` layers of the range (`--gpu-experts k`): the
+    /// rest of a layer is read in full at every token, the experts only a few at a time.
+    pub cpu_moe: Option<u32>,
     /// Context length of one session, in tokens.
     pub context: u32,
     /// Sessions the stage keeps state for at the same time.
@@ -258,6 +262,12 @@ impl StageProcess {
             command
                 .arg("--gpu-layers")
                 .arg(config.gpu_layers.to_string());
+        }
+        if let Some(gpu_experts) = config.cpu_moe.filter(|_| config.gpu_layers > 0) {
+            command.arg("--cpu-moe");
+            if gpu_experts > 0 {
+                command.arg("--gpu-experts").arg(gpu_experts.to_string());
+            }
         }
         if config.threads > 0 {
             command.arg("-t").arg(config.threads.to_string());

@@ -350,10 +350,10 @@ index 0000000..05d762d
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/examples/stage-server/stage-server.cpp b/examples/stage-server/stage-server.cpp
 new file mode 100644
-index 0000000..de9e659
+index 0000000..4467e22
 --- /dev/null
 +++ b/examples/stage-server/stage-server.cpp
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,981 @@
 +// Stage server: serves one layer range of the model to a parent process over stdin/stdout.
 +//
 +//   bitty-stage -m model.gguf --start 8 --end 16 [-t threads] [--ctx 4096] [--sessions 4] [--batch 512]
@@ -872,6 +872,8 @@ index 0000000..de9e659
 +    bool        mtp = false;
 +    int         mtp_vocab = 0; // the MTP head guesses among the first N tokens only (0: all)
 +    bool        no_head = false;
++    bool        cpu_moe = false; // the routed experts stay on the processor, the rest goes to the card
++    int         gpu_experts = 0; // with --cpu-moe: the experts of this many layers, from the top of the range, go to the card too
 +
 +    for (int i = 1; i < argc; ++i) {
 +        const std::string a = argv[i];
@@ -889,6 +891,10 @@ index 0000000..de9e659
 +        }
 +        if (a == "--no-head") {
 +            no_head = true;
++            continue;
++        }
++        if (a == "--cpu-moe") {
++            cpu_moe = true;
 +            continue;
 +        }
 +        if (a == "--vocab-only") {
@@ -911,6 +917,7 @@ index 0000000..de9e659
 +        else if (a == "--rollback") srv.rollback   = atoi(argv[++i]);
 +        else if (a == "--mtp-p-min") srv.mtp_p_min = (float) atof(argv[++i]);
 +        else if (a == "--mtp-vocab") mtp_vocab = atoi(argv[++i]);
++        else if (a == "--gpu-experts") gpu_experts = atoi(argv[++i]);
 +        else {
 +            fprintf(stderr, "unknown argument %s\n", a.c_str());
 +            return 2;
@@ -938,7 +945,7 @@ index 0000000..de9e659
 +    }
 +    // --start N --end N with N the layer count serves the head alone
 +    if (model_path.empty() || (!vocab_only && (srv.end < srv.begin || srv.end == 0)) || srv.begin < 0 || srv.n_sessions < 1 || srv.n_batch < 1 || srv.n_ctx_seq < 1 || srv.rollback < 0) {
-+        fprintf(stderr, "usage: %s -m model.gguf --start N --end M [-t threads] [--gpu-layers N] [--ctx 4096] [--sessions 4] [--batch 512] [--top-logits N] [--rollback N] [--round-f16]\n"
++        fprintf(stderr, "usage: %s -m model.gguf --start N --end M [-t threads] [--gpu-layers N] [--cpu-moe [--gpu-experts K]] [--ctx 4096] [--sessions 4] [--batch 512] [--top-logits N] [--rollback N] [--round-f16]\n"
 +                        "       %s -m model.gguf --vocab-only\n"
 +                        "       %s --list-devices\n", argv[0], argv[0], argv[0]);
 +        return 2;
@@ -959,6 +966,32 @@ index 0000000..de9e659
 +    mparams.stage_round_f16   = round_f16 && !vocab_only;
 +    mparams.stage_no_head     = no_head && !vocab_only;
 +    mparams.vocab_only        = vocab_only;
++    // With --cpu-moe the --gpu-layers count puts every other weight of those layers on the card:
++    // attention, shared expert, norms and router are read in full at every token, the routed
++    // experts only 8 of 256 at a time, so most of the bytes a token reads go to the card while
++    // the experts, nine tenths of the size, stay in RAM.
++    // --gpu-experts K leaves the experts of the top K layers of the range on the card as well.
++    static std::vector<std::string> cpu_moe_patterns;
++    static std::vector<llama_model_tensor_buft_override> cpu_moe_overrides;
++    if (cpu_moe && !vocab_only) {
++        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        if (cpu) {
++            const char * exps = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
++            if (gpu_experts <= 0) {
++                cpu_moe_patterns.push_back(exps);
++            } else {
++                const int end = srv.end > srv.begin ? srv.end : srv.begin;
++                for (int il = srv.begin; il < end - gpu_experts; ++il) {
++                    cpu_moe_patterns.push_back("^blk\\." + std::to_string(il) + exps);
++                }
++            }
++            for (const std::string & pattern : cpu_moe_patterns) {
++                cpu_moe_overrides.push_back({ pattern.c_str(), ggml_backend_dev_buffer_type(cpu) });
++            }
++            cpu_moe_overrides.push_back({ nullptr, nullptr });
++            mparams.tensor_buft_overrides = cpu_moe_overrides.data();
++        }
++    }
 +    if (mtp && no_head) mtp = false;
 +    if (mtp && !vocab_only) {
 +        // the head needs its block and the token table, which a stage file may not have

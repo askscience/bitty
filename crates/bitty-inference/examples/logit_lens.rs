@@ -16,6 +16,7 @@ fn config(engine: &PathBuf, model: &PathBuf, start: u32, end: u32) -> StageProce
         end_layer_exclusive: end,
         threads: 0,
         gpu_layers: 0,
+        cpu_moe: None,
         context: 8192,
         sessions: 1,
         top_logits: 64,

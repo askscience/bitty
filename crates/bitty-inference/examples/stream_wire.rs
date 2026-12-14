@@ -18,6 +18,7 @@ fn config(engine: &PathBuf, model: &PathBuf, start: u32, end: u32, sessions: u32
         end_layer_exclusive: end,
         threads: 0,
         gpu_layers: 0,
+        cpu_moe: None,
         context: 8192,
         sessions,
         top_logits: 16,

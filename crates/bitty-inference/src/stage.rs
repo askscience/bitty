@@ -7,7 +7,7 @@
 //! made-up activations.
 
 use crate::gpu::{
-    find_gpu_engine, gpu_is_faster, gpu_lock, gpu_mode, layers_that_fit, probe_gpu_engine,
+    find_gpu_engine, gpu_is_faster, gpu_lock, gpu_mode, layers_that_fit, dense_layers_that_fit, warm_engine, moe_layers_present, probe_gpu_engine,
     time_engine, GpuMode,
 };
 use crate::stage_process::{
@@ -607,7 +607,7 @@ impl StageExecutor {
     ) -> Result<StageProcess, StageProcessError> {
         let (start, end) = (range.start_layer, range.end_layer_exclusive);
         let layer_count = self.metadata.layer_count;
-        let spawn = |engine: &Path, gpu_layers: u32| {
+        let spawn = |engine: &Path, gpu_layers: u32, cpu_moe: Option<u32>| {
             StageProcess::spawn(&StageProcessConfig {
                 engine: engine.to_path_buf(),
                 model: model.to_path_buf(),
@@ -615,6 +615,7 @@ impl StageExecutor {
                 end_layer_exclusive: end,
                 threads: self.options.threads,
                 gpu_layers,
+                cpu_moe,
                 context: self.options.context,
                 sessions: self.options.sessions,
                 top_logits: crate::sampling::top_logits_limit() as u32,
@@ -638,10 +639,10 @@ impl StageExecutor {
                 .then(probe_gpu_engine)
                 .flatten()
                 .map(|gpu| gpu.path);
-            return spawn(gpu_engine.as_deref().unwrap_or(cpu_engine), layers);
+            return spawn(gpu_engine.as_deref().unwrap_or(cpu_engine), layers, None);
         }
         if self.engine_fixed || find_gpu_engine().is_none() {
-            return spawn(cpu_engine, 0);
+            return spawn(cpu_engine, 0, None);
         }
         // a verdict of this process for the same range: the card does not change under it
         let verdict_key = (start, end);
@@ -651,25 +652,25 @@ impl StageExecutor {
             .get(&verdict_key)
             .copied();
         if known == Some(false) {
-            return spawn(cpu_engine, 0);
+            return spawn(cpu_engine, 0, None);
         }
         // from reading the free memory to the end of the load, one node of a machine at a time
         let _lock = gpu_lock();
         let Some((gpu_engine, candidates)) = self.gpu_candidates(model, range) else {
-            return spawn(cpu_engine, 0);
+            return spawn(cpu_engine, 0, None);
         };
         let check = known.is_none()
             && std::env::var("BITTY_GPU_CHECK").map_or(true, |value| value.trim() != "0");
         // The processor first: its time is the one to beat. Its engine goes away before the
         // card is loaded, a machine has no room for the layers twice.
         let cpu_time = if check {
-            let mut process = spawn(cpu_engine, 0)?;
+            let mut process = spawn(cpu_engine, 0, None)?;
             time_engine(&mut process).ok()
         } else {
             None
         };
-        for (layers, what) in candidates {
-            let loaded = spawn(&gpu_engine, layers).and_then(|mut process| {
+        for (layers, cpu_moe, what) in candidates {
+            let loaded = spawn(&gpu_engine, layers, cpu_moe).and_then(|mut process| {
                 let time = if check {
                     Some(time_engine(&mut process)?)
                 } else {
@@ -689,7 +690,7 @@ impl StageExecutor {
                 (Some(cpu), Some(gpu)) => {
                     let faster = gpu_is_faster(cpu, gpu);
                     eprintln!(
-                        "bitty: {what} on the graphics card: {:.1} ms a token, {:.1} on the processor alone: {}",
+                        "bitty: {what} on the graphics card: {:.1} ms for a token and a pass of nine, {:.1} on the processor alone: {}",
                         gpu.as_secs_f64() * 1000.0,
                         cpu.as_secs_f64() * 1000.0,
                         if faster { "the card is used" } else { "the card is not used" }
@@ -706,13 +707,17 @@ impl StageExecutor {
                 .unwrap_or_else(|lock| lock.into_inner())
                 .insert(verdict_key, faster);
             if faster {
+                let mut process = process;
+                if let Err(err) = warm_engine(&mut process) {
+                    eprintln!("bitty: warming the graphics card failed ({err})");
+                }
                 return Ok(process);
             }
             drop(process);
-            return spawn(cpu_engine, 0);
+            return spawn(cpu_engine, 0, None);
         }
         eprintln!("bitty: layers {start}..{end} are computed on the processor");
-        spawn(cpu_engine, 0)
+        spawn(cpu_engine, 0, None)
     }
 
     /// What of `range` to try on a graphics card: the engine for it, and llama.cpp's count of
@@ -722,16 +727,9 @@ impl StageExecutor {
         &self,
         model: &Path,
         range: &AssignedLayerRange,
-    ) -> Option<(PathBuf, Vec<(u32, String)>)> {
+    ) -> Option<(PathBuf, Vec<(u32, Option<u32>, String)>)> {
         let (start, end) = (range.start_layer, range.end_layer_exclusive);
         let layer_count = self.metadata.layer_count;
-        if self.metadata.architecture == "qwen4exp" && std::env::var_os("BITTY_GPU_QWEN4").is_none()
-        {
-            // On the Vulkan engine Qwen4 was slower than the processor on an RX 5500M, and a
-            // prompt with layers on the card lost the device (2026-12-11): the processor does
-            // it until that is understood. `BITTY_GPU_QWEN4=1` tries the card anyway.
-            return None;
-        }
         let gpu = probe_gpu_engine().filter(|gpu| gpu.usable(gpu_mode()))?;
         // A node that fetches its stages was opened on the vocabulary file, which names no
         // weights: the sizes are in the stage file itself.
@@ -747,15 +745,48 @@ impl StageExecutor {
         // The sizes of the weights are known, what the engine needs on top of them is not:
         // if the load fails with all that should fit, half of it is tried.
         let budget = gpu.weight_budget_bytes();
-        let mut candidates: Vec<(u32, String)> = Vec::new();
-        for budget in [budget, budget / 2] {
-            let fit = layers_that_fit(tensors, start, end, layer_count, budget);
+        let mut candidates: Vec<(u32, Option<u32>, String)> = Vec::new();
+        // A mixture of experts: everything but the routed experts goes to the card, which on
+        // Qwen4 is three quarters of the bytes a token reads in a tenth of the size (Radeon
+        // RX 5500M, whole model: 132 ms a token on the processor, 88 this way). Whole layers
+        // on the card were slower than the processor there, so a MoE range tries only this.
+        let moe = moe_layers_present(tensors, start, end);
+        for budget in [budget, budget / 2].into_iter().filter(|_| moe) {
+            let fit = dense_layers_that_fit(tensors, start, end, layer_count, budget);
             let layers = engine_gpu_layers(fit.layers, fit.output, start, end, layer_count);
-            if layers == 0 || candidates.iter().any(|(tried, _)| *tried == layers) {
+            if layers == 0
+                || candidates
+                    .iter()
+                    .any(|(tried, experts, _)| *tried == layers && *experts == Some(fit.experts))
+            {
                 continue;
             }
             candidates.push((
                 layers,
+                Some(fit.experts),
+                format!(
+                    "the attention and shared weights of {} of the {} layers {start}..{end}{}{} ({} MB)",
+                    fit.layers,
+                    end.saturating_sub(start),
+                    if fit.output { " and the output layer" } else { "" },
+                    if fit.experts > 0 {
+                        format!(", the experts of the top {}", fit.experts)
+                    } else {
+                        String::new()
+                    },
+                    fit.bytes / 1024 / 1024
+                ),
+            ));
+        }
+        for budget in [budget, budget / 2].into_iter().filter(|_| !moe) {
+            let fit = layers_that_fit(tensors, start, end, layer_count, budget);
+            let layers = engine_gpu_layers(fit.layers, fit.output, start, end, layer_count);
+            if layers == 0 || candidates.iter().any(|(tried, _, _)| *tried == layers) {
+                continue;
+            }
+            candidates.push((
+                layers,
+                None,
                 format!(
                     "{} of the {} layers {start}..{end}{} ({} MB of weights)",
                     fit.layers,

@@ -33,8 +33,13 @@ pub const ASSUMED_GPU_SPEEDUP: f64 = 2.5;
 /// memory, and the timing is short.
 const GPU_MUST_WIN_BY: f64 = 0.9;
 
-/// Tokens the timing decodes after the first, which is left out: on a card it builds the
-/// programs of every operation.
+/// Tokens the timing decodes and leaves out before it measures. On a card the first ones build
+/// the programs of every operation, and both engines get faster over the first dozen tokens: on
+/// a Radeon RX 5500M (whole Qwen4, experts in RAM) a token took 240 ms, then 150 at the fourth
+/// and 90 at the twelfth, the processor 196, 150 and 121. Timed after one token, the card lost.
+const WARMUP_TOKENS: u32 = 10;
+
+/// Tokens timed after the warm-up; the best one counts.
 const TIMED_TOKENS: u32 = 4;
 
 /// The session the timing uses. Requests count their sessions up from 1.
@@ -272,36 +277,94 @@ pub fn gpu_lock() -> GpuLock {
     GpuLock(file)
 }
 
-/// The time an engine takes for one token of its range, the best of a few. The input is
-/// made up: the time of a layer does not depend on what the numbers are. Leaves no session
-/// behind.
+/// Tokens of the larger pass the timing also measures: a token and the eight guesses a ring
+/// checks with it (`DEFAULT_ROLLBACK`).
+const GUESS_PASS_TOKENS: u32 = 9;
+
+/// The time an engine takes for one token of its range plus the time of a pass of nine, the
+/// best of a few of each. A ring sends both: tokens alone and tokens with the guesses of the
+/// MTP head. A card can win one and lose the other: on a Radeon RX 5500M with the dense weights
+/// of Qwen4 on it a token took 104 ms against 131 on the processor, a pass of nine 450 against
+/// 370 (the processor reads each expert once for all nine). Timed on single tokens only, the
+/// card was kept and the ring answered in 14.5 s what the processor did in 7.4.
+///
+/// The input is made up: the time of a layer does not depend on what the numbers are. Leaves no
+/// session behind.
 pub fn time_engine(process: &mut StageProcess) -> Result<Duration, StageProcessError> {
     let info = process.info();
     // small values of both signs; all zeros would be a special case for some operations
-    let hidden: Vec<u8> = (0..info.hidden_size)
-        .flat_map(|index| (((index % 7) as f32 - 3.0) * 0.01).to_le_bytes())
-        .collect();
-    let mut best = Duration::MAX;
+    let hidden = |tokens: u32| -> Vec<u8> {
+        (0..info.hidden_size * tokens)
+            .flat_map(|index| (((index % 7) as f32 - 3.0) * 0.01).to_le_bytes())
+            .collect()
+    };
+    let one = hidden(1);
+    let nine = hidden(GUESS_PASS_TOKENS);
+    let mut best_one = Duration::MAX;
+    let mut best_pass = Duration::MAX;
     let mut run = |process: &mut StageProcess| {
-        for position in 0..=TIMED_TOKENS {
+        let mut position = 0;
+        for step in 0..WARMUP_TOKENS + TIMED_TOKENS {
             let started = Instant::now();
             if info.is_first() {
                 process.decode_tokens(TIMING_SESSION, position, &[1], false)?;
             } else {
-                process.decode_hidden(TIMING_SESSION, position, 1, &hidden, false)?;
+                process.decode_hidden(TIMING_SESSION, position, 1, &one, false)?;
             }
-            if position > 0 {
-                best = best.min(started.elapsed());
+            position += 1;
+            if step >= WARMUP_TOKENS {
+                best_one = best_one.min(started.elapsed());
+            }
+        }
+        for step in 0..1 + TIMED_TOKENS / 2 {
+            let started = Instant::now();
+            if info.is_first() {
+                let ids = vec![1u32; GUESS_PASS_TOKENS as usize];
+                process.decode_tokens(TIMING_SESSION, position, &ids, true)?;
+            } else {
+                process.decode_hidden(TIMING_SESSION, position, GUESS_PASS_TOKENS, &nine, true)?;
+            }
+            position += GUESS_PASS_TOKENS;
+            if step > 0 {
+                best_pass = best_pass.min(started.elapsed());
             }
         }
         Ok(())
     };
     let result = run(process);
     let ended = process.end_session(TIMING_SESSION);
-    result.and(ended).map(|_| best)
+    result.and(ended).map(|_| best_one + best_pass)
 }
 
-/// Whether a card that took `gpu` for a token is kept over a processor that took `cpu`.
+/// Passes of every size a ring sends, run once on an engine that computes on a card before it
+/// serves, so the card has built its programs for each size before a request times them. Leaves
+/// no session behind.
+pub fn warm_engine(process: &mut StageProcess) -> Result<(), StageProcessError> {
+    let info = process.info();
+    let mut position = 0;
+    let sizes = [1u32, 2, 3, 5, 9, 64];
+    let result = (|| {
+        for &tokens in &sizes {
+            for every_row in [false, true] {
+                if info.is_first() {
+                    let ids = vec![1u32; tokens as usize];
+                    process.decode_tokens(TIMING_SESSION, position, &ids, every_row)?;
+                } else {
+                    let hidden: Vec<u8> = (0..info.hidden_size * tokens)
+                        .flat_map(|index| (((index % 7) as f32 - 3.0) * 0.01).to_le_bytes())
+                        .collect();
+                    process.decode_hidden(TIMING_SESSION, position, tokens, &hidden, every_row)?;
+                }
+                position += tokens;
+            }
+        }
+        Ok(())
+    })();
+    let ended = process.end_session(TIMING_SESSION);
+    result.and(ended)
+}
+
+/// Whether a card that took `gpu` (see [`time_engine`]) is kept over a processor that took `cpu`.
 pub fn gpu_is_faster(cpu: Duration, gpu: Duration) -> bool {
     gpu.as_secs_f64() <= cpu.as_secs_f64() * GPU_MUST_WIN_BY
 }
@@ -367,6 +430,82 @@ pub fn layers_that_fit(
         }
         fit.bytes += bytes;
         fit.layers += 1;
+    }
+    fit
+}
+
+/// Whether the range has routed experts (`*_exps` tensors): a mixture of experts.
+pub fn moe_layers_present(tensors: &[TensorMetadata], start: u32, end: u32) -> bool {
+    tensors.iter().any(|tensor| {
+        tensor.layer_id.is_some_and(|layer| layer >= start && layer < end) && is_expert(tensor)
+    })
+}
+
+fn is_expert(tensor: &TensorMetadata) -> bool {
+    tensor.name.contains("_exps")
+}
+
+/// What of a mixture-of-experts stage goes to the card when its routed experts stay in RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenseFit {
+    /// Layers whose other weights are on the card, counted from the top of the range.
+    pub layers: u32,
+    /// The output layer, as in [`GpuFit`].
+    pub output: bool,
+    /// Of those layers, how many from the top also have their experts on the card.
+    pub experts: u32,
+    pub bytes: u64,
+}
+
+/// The share of the memory left after the dense weights that experts may take. The rest is for
+/// the buffers of the computation, which grow with the layers on the card: on a Radeon RX 5500M
+/// (8 GB, whole Qwen4) the experts of 6 layers made a token 6% faster, those of 10 (most of the
+/// free memory) 25% slower.
+const EXPERT_SHARE: f64 = 0.6;
+
+/// How much of `[start, end)` goes to the card in `budget` bytes with the routed experts kept
+/// in RAM: the output layer first on the final stage, then the dense weights of each layer from
+/// the top down, then the experts of the top layers in what is left.
+pub fn dense_layers_that_fit(
+    tensors: &[TensorMetadata],
+    start: u32,
+    end: u32,
+    layer_count: u32,
+    budget: u64,
+) -> DenseFit {
+    let mut fit = DenseFit::default();
+    if end == layer_count {
+        let output = layers_that_fit(tensors, end, end, layer_count, budget);
+        if !output.output {
+            return fit;
+        }
+        fit.output = true;
+        fit.bytes = output.bytes;
+    }
+    let layer_bytes = |layer: u32, experts: bool| -> u64 {
+        tensors
+            .iter()
+            .filter(|tensor| tensor.layer_id == Some(layer) && is_expert(tensor) == experts)
+            .map(|tensor| tensor.byte_len)
+            .sum()
+    };
+    for layer in (start..end).rev() {
+        let bytes = layer_bytes(layer, false);
+        if bytes == 0 || fit.bytes + bytes > budget {
+            break;
+        }
+        fit.bytes += bytes;
+        fit.layers += 1;
+    }
+    let mut room = (budget.saturating_sub(fit.bytes) as f64 * EXPERT_SHARE) as u64;
+    for layer in (end - fit.layers..end).rev() {
+        let bytes = layer_bytes(layer, true);
+        if bytes == 0 || bytes > room {
+            break;
+        }
+        room -= bytes;
+        fit.bytes += bytes;
+        fit.experts += 1;
     }
     fit
 }
@@ -498,6 +637,32 @@ mod tests {
             .collect();
         let fit = layers_that_fit(&tensors, 4, 8, 8, 301);
         assert_eq!((fit.layers, fit.output, fit.bytes), (1, true, 301));
+    }
+
+    fn moe() -> Vec<TensorMetadata> {
+        let mut tensors = vec![tensor("output.weight", None, 50)];
+        for layer in 0..4 {
+            tensors.push(tensor(&format!("blk.{layer}.attn_qkv.weight"), Some(layer), 10));
+            tensors.push(tensor(&format!("blk.{layer}.ffn_up_exps.weight"), Some(layer), 100));
+        }
+        tensors
+    }
+
+    #[test]
+    fn a_mixture_of_experts_puts_its_dense_weights_first() {
+        let tensors = moe();
+        assert!(moe_layers_present(&tensors, 0, 4));
+        assert!(!moe_layers_present(&model(), 0, 8));
+        // a middle stage: the dense weights of both layers, no room for experts
+        let fit = dense_layers_that_fit(&tensors, 1, 3, 4, 25);
+        assert_eq!((fit.layers, fit.output, fit.experts, fit.bytes), (2, false, 0, 20));
+        // room for the experts of one layer, the top one
+        let fit = dense_layers_that_fit(&tensors, 1, 3, 4, 200);
+        assert_eq!((fit.layers, fit.experts, fit.bytes), (2, 1, 120));
+        // the final stage: output first
+        let fit = dense_layers_that_fit(&tensors, 2, 4, 4, 65);
+        assert_eq!((fit.layers, fit.output, fit.experts), (1, true, 0));
+        assert_eq!(dense_layers_that_fit(&tensors, 2, 4, 4, 40), DenseFit::default());
     }
 
     #[test]

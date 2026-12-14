@@ -43,6 +43,7 @@ impl HeadModel {
             end_layer_exclusive: layers,
             threads,
             gpu_layers: 0,
+            cpu_moe: None,
             context: 8192,
             sessions: SESSIONS,
             top_logits: crate::sampling::top_logits_limit() as u32,

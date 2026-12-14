@@ -132,12 +132,25 @@ a reserve of 512 MB, are counted for the card, from the top of the range down;
 on the final stage the output layer goes first. If the engine fails to load
 with them, half of that memory is tried once.
 
+A range with routed experts (a mixture of experts such as Qwen4) is placed
+differently: the engine gets `--cpu-moe`, which keeps the `*_exps` tensors in
+RAM and puts everything else of the layers on the card. On Qwen4 the dense
+part of a layer (attention, shared expert, norms, router) is 48 MB and is read
+in full at every token, while of the 482 MB of experts a token reads 8 of 256,
+about 15 MB: three quarters of the bytes a token reads go to the card in a
+tenth of the size, so even a card of 1 or 2 GB holds the dense part of several
+layers. The output layer goes first on the final stage, then the dense weights
+from the top of the range down, then, in 60% of what is left, the experts of
+the top layers (`--gpu-experts K`). Whole layers are not tried for such a range.
+
 Then the card has to prove itself. The node starts the engine for the
-processor, decodes five tokens of made-up input and keeps the best time of the
-last four; it does the same with the layers on the card (the first token is
-left out because the card builds its programs on it). The card stays when its
-time is at most 0.9 of the processor's, otherwise the engine for the processor
-is started again. The verdict for a range is kept while the node runs. This
+processor, decodes ten tokens of made-up input to warm it up, then times four
+single tokens and two passes of nine (a token and eight guesses, what a ring
+checks with the MTP head), and keeps the best single token plus the best pass;
+it does the same with the layers on the card. The card stays when its time is
+at most 0.9 of the processor's, otherwise the engine for the processor is
+started again. A card that stays runs one pass of each size a ring sends
+before it serves. The verdict for a range is kept while the node runs. This
 costs two or three loads the first time. A card built into the processor is
 used only when asked for, and software drivers such as llvmpipe never. From
 reading the free memory to the end of the load a node holds a lock file in the
@@ -562,11 +575,20 @@ The release checks run a Qwen4 of four layers with random weights (written by
 llama.cpp's `test-llama-archs`, which the patch makes save four layers) with the
 real tokenizer put on it by `scripts/make-test-model.py`: 119 MB.
 
-Vulkan on a Radeon RX 5500M (RADV, 8 GB): with layers on the card Qwen4 was
-slower than the processor (3.5 to 5.3 tokens/s against 7.3), and a prompt lost
-the device. Bitty keeps Qwen4 on the processor (`BITTY_GPU_QWEN4=1` tries the
-card). llama.cpp issue 21724 (`GGML_VK_MAX_NODES_PER_SUBMIT`) is the likely
-cause of the lost device; not tried yet.
+Vulkan on a Radeon RX 5500M (RADV, 8 GB): with whole layers on the card Qwen4
+was slower than the processor (3.5 to 5.3 tokens/s against 7.3), and a prompt
+lost the device (2026-12-11). With `--cpu-moe` (2026-12-14, whole model, i9-9980HK,
+8 threads): 88 ms a token against 132 on the processor alone in
+`stage_bench.py` (83 with the experts of the top 6 layers on the card too, 110
+with those of 10, which filled the card), a 500-token prompt in 6.6 s against
+11.7, no lost device. In the engine alone with the MTP head and rows a token
+took 104 ms against 131, a pass of nine 450 against 370: the processor reads
+each routed expert once for the nine tokens, the card waits for the processor
+on them nine times over. A node holding the whole model answered 120 tokens in
+7.4 to 8.3 s on the processor and in 14.5 s with the card, so the check times
+both kinds of pass and on this machine keeps the processor (421 ms against
+439, not 0.9 of it). A card with a weaker processor beside it is where this
+should pay.
 
 Qwen3.5-0.8B Q4_K_M (dense `qwen35`, 24 layers), CPU: logits are bit-identical
 to the whole model (max difference 0) for cuts `8,16`, `12`, `3,4,13,23`,

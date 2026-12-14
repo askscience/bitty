@@ -16,7 +16,7 @@ pub use executor::{
     StubLayerExecutor,
 };
 pub use gpu::{
-    find_gpu_engine, gpu_lock, gpu_mode, layers_that_fit, probe_gpu_engine, speedup_with_share,
+    find_gpu_engine, gpu_lock, gpu_mode, layers_that_fit, dense_layers_that_fit, moe_layers_present, warm_engine, probe_gpu_engine, speedup_with_share,
     GpuDevice, GpuEngine, GpuFit, GpuMode,
 };
 pub use guess_cache::{

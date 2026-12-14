@@ -58,6 +58,7 @@ impl DraftModel {
             end_layer_exclusive: layers,
             threads,
             gpu_layers,
+            cpu_moe: None,
             context,
             sessions: SESSIONS,
             top_logits: 1,
