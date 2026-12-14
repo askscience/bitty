@@ -203,6 +203,20 @@ This is for far machines that are also far from each other: two home PCs in
 different countries were seen to hand a token to each other in 250 to 370 ms
 through a relay, more than all the layers of the pass.
 
+### Worker to worker, or through the leader
+
+A token can go round the ring from worker to worker, or each worker can send
+its result back to the leader, which hands it to the next one. The first saves
+a trip on a ring where the machines are near each other; the second wins when
+one machine is slow to send to the next one but quick to answer the leader
+(the test ring of 2026-12-14: 96 tokens in 33 s through the leader against 48
+to 51 s worker to worker). The leader times a pass on both for the plan it has,
+keeps the faster, and gives one request in ten to the other to see whether the
+links changed. Its log says `the tokens go through the coordinator` (or `from
+worker to worker`) with both times when the choice changes. A route that fails
+is left until the plan changes. `BITTY_CHAIN=0` keeps every token on the
+leader.
+
 ### How many layers a machine gets
 
 The layers are shared in proportion to speed, inside what the memory and the

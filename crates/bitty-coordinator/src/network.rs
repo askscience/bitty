@@ -59,6 +59,8 @@ pub struct NetworkCoordinator {
     /// The topology in which the workers could not pass a token to each other. While it
     /// lasts, every worker answers the coordinator instead.
     chain_broken: Arc<Mutex<Option<String>>>,
+    /// The time a pass takes on each route, for the plan of this epoch.
+    route_times: Arc<std::sync::Mutex<RouteTimes>>,
     /// The small model that guesses tokens for the workers to check, opened on first use.
     draft_path: Option<PathBuf>,
     draft: Arc<Mutex<DraftSlot>>,
@@ -447,6 +449,82 @@ fn chain_wanted() -> bool {
         .unwrap_or(true)
 }
 
+/// The two ways a token can go round the ring: from worker to worker, or each worker back
+/// to the coordinator. Which one is faster depends on the links: on a ring where one machine
+/// is slow to send to the next one but quick to answer the leader, the second won (96 tokens
+/// in 33 s against 48 to 51 s). The leader times both on the plan it has and keeps the faster,
+/// and tries the other one now and then in case the links changed.
+#[derive(Debug, Default)]
+struct RouteTimes {
+    epoch: String,
+    /// Milliseconds a pass after the first, worker to worker and through the coordinator.
+    chain: Option<f64>,
+    direct: Option<f64>,
+    /// Requests since the slower route was last tried.
+    since_tried: u32,
+    /// The route the last request was given, to say in the log when it changes.
+    last_chain: Option<bool>,
+}
+
+impl RouteTimes {
+    /// A request in this many takes the slower route, to keep its time fresh.
+    const TRY_EVERY: u32 = 10;
+    /// A request with fewer passes after the first one says too little to count.
+    const FEWEST_PASSES: u32 = 5;
+
+    /// Whether the next request goes from worker to worker.
+    fn chain_next(&mut self, epoch: &str) -> bool {
+        if self.epoch != epoch {
+            *self = Self {
+                epoch: epoch.to_string(),
+                ..Self::default()
+            };
+        }
+        let chain = match (self.chain, self.direct) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(chain), Some(direct)) => {
+                let faster = chain <= direct;
+                self.since_tried += 1;
+                if self.since_tried >= Self::TRY_EVERY {
+                    self.since_tried = 0;
+                    !faster
+                } else {
+                    faster
+                }
+            }
+        };
+        if self.last_chain != Some(chain) {
+            if let (Some(chain_ms), Some(direct_ms)) = (self.chain, self.direct) {
+                println!(
+                    "the tokens go {}: {chain_ms:.0} ms a pass worker to worker, {direct_ms:.0} through the coordinator",
+                    if chain {
+                        "from worker to worker"
+                    } else {
+                        "through the coordinator"
+                    }
+                );
+            }
+            self.last_chain = Some(chain);
+        }
+        chain
+    }
+
+    /// The time of a request that is done. A new time counts as much as all the old ones.
+    fn note(&mut self, epoch: &str, chain: bool, passes: u32, micros: u64) {
+        if self.epoch != epoch || passes < Self::FEWEST_PASSES {
+            return;
+        }
+        let ms = micros as f64 / passes as f64 / 1000.0;
+        let slot = if chain {
+            &mut self.chain
+        } else {
+            &mut self.direct
+        };
+        *slot = Some(slot.map_or(ms, |old| (old + ms) / 2.0));
+    }
+}
+
 /// The request the leader sends through the ring when it is ready (see `warm_up`).
 const WARM_UP_REQUEST: &str = "bitty-warm-up";
 
@@ -532,6 +610,7 @@ impl NetworkCoordinator {
             text_codec: Arc::new(Mutex::new(None)),
             prepare_lock: Arc::new(Mutex::new(())),
             chain_broken: Arc::new(Mutex::new(None)),
+            route_times: Arc::default(),
             draft_path: None,
             draft: Arc::default(),
             head: Arc::default(),
@@ -1533,7 +1612,16 @@ impl NetworkCoordinator {
         if !chain_wanted() || assignments.len() < 2 {
             return None;
         }
-        if self.chain_broken.lock().await.as_deref() == Some(self.epoch().await.as_str()) {
+        let epoch = self.epoch().await;
+        if self.chain_broken.lock().await.as_deref() == Some(epoch.as_str()) {
+            return None;
+        }
+        let chain = self
+            .route_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .chain_next(&epoch);
+        if !chain {
             return None;
         }
         let registry = self.registry.lock().await;
@@ -2680,6 +2768,18 @@ impl NetworkCoordinator {
         for line in &trace_lines {
             println!("{line}");
         }
+        if request_id != WARM_UP_REQUEST {
+            let epoch = self.epoch().await;
+            self.route_times
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .note(
+                    &epoch,
+                    route.is_some(),
+                    (step - first_step) as u32,
+                    token_micros,
+                );
+        }
         if std::env::var_os("BITTY_TIMING").is_some() && outputs.len() > first_pass_tokens {
             let steps = (outputs.len() - first_pass_tokens) as f64;
             let hops: Vec<String> = assignments
@@ -3202,6 +3302,33 @@ mod update_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_faster_route_is_kept_and_the_other_tried_now_and_then() {
+        let mut times = RouteTimes::default();
+        // nothing timed: worker to worker first, then through the coordinator once
+        assert!(times.chain_next("e1"));
+        times.note("e1", true, 50, 50 * 450_000);
+        assert!(!times.chain_next("e1"));
+        times.note("e1", false, 50, 50 * 320_000);
+        let picks = (0..RouteTimes::TRY_EVERY)
+            .map(|_| times.chain_next("e1"))
+            .collect::<Vec<_>>();
+        assert_eq!(picks.iter().filter(|chain| **chain).count(), 1, "{picks:?}");
+        assert!(!picks[0]);
+        // a new plan times both again
+        assert!(times.chain_next("e2"));
+    }
+
+    #[test]
+    fn a_short_request_or_one_of_another_plan_is_not_counted() {
+        let mut times = RouteTimes::default();
+        assert!(times.chain_next("e1"));
+        times.note("e1", true, 2, 2 * 450_000);
+        times.note("e0", true, 50, 50 * 450_000);
+        assert!(times.chain_next("e1"));
+    }
+
     use super::*;
 
     #[test]
