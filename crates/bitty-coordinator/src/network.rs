@@ -91,6 +91,8 @@ pub struct NetworkCoordinator {
     /// When the order of the ring was last changed for shorter trips: it moves layers, so
     /// not more than once in `RING_ORDER_PAUSE`.
     ring_reordered: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// When the leader last said why the order of the ring stays.
+    ring_logged: Arc<std::sync::Mutex<Option<Instant>>>,
     /// The model as the nodes can fetch it, told to each node that registers.
     model_name: Option<String>,
     /// What each node last said it holds, and when that was logged.
@@ -236,6 +238,8 @@ fn holdings_kind(holdings: &str) -> String {
 /// The ranges of the last plan, and the file they are written to.
 /// The least time between two changes of the order of the ring.
 const RING_ORDER_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// The least time between two lines of the log on why the order of the ring stays.
+const RING_LOG_PAUSE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug)]
 struct KeptPlan {
@@ -532,6 +536,7 @@ impl NetworkCoordinator {
             head_file: Arc::default(),
             link_rtts: Arc::default(),
             ring_reordered: Arc::default(),
+            ring_logged: Arc::default(),
             conversations: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
@@ -1215,6 +1220,27 @@ impl NetworkCoordinator {
         let Some((ranges, now, shortest)) =
             crate::scheduler::shorter_ring(&plan.ranges, &profiles, &links)
         else {
+            let mut logged = self
+                .ring_logged
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if logged.is_none_or(|at| at.elapsed() >= RING_LOG_PAUSE) {
+                *logged = Some(Instant::now());
+                let order = plan
+                    .ranges
+                    .iter()
+                    .filter_map(|(node, _, _, _)| {
+                        profiles.iter().find(|profile| &profile.node_id == node)
+                    })
+                    .collect::<Vec<_>>();
+                let trips = crate::scheduler::ring_trips_ms(&order, &links)
+                    .map(|trips| format!("{trips:.0} ms of round trips for a pass"))
+                    .unwrap_or_else(|| "a link between neighbours not measured yet".into());
+                println!(
+                    "the order of the ring stays: {trips}; links between nodes: {}",
+                    links.describe()
+                );
+            }
             return;
         };
         if let Err(err) = self.halda().keep(&ranges, &profiles, &self.layers) {

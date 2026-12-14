@@ -2027,6 +2027,8 @@ impl PeerLinks {
                 String,
                 bitty_protocol::worker_client::WorkerRpcClient,
             > = std::collections::HashMap::new();
+            let mut logged: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
             loop {
                 sleep(Self::ROUND).await;
                 let Some(endpoint) = NODE_ENDPOINT.get().cloned() else {
@@ -2056,12 +2058,29 @@ impl PeerLinks {
                             }
                         }
                     };
-                    match tokio::time::timeout(Self::TIMEOUT, client.ping()).await {
-                        Ok(Ok(rtt)) => links.note(&node, &address, rtt.as_secs_f64() * 1000.0),
-                        // a new connection next round
-                        _ => {
-                            clients.remove(&address);
+                    let outcome = match tokio::time::timeout(Self::TIMEOUT, client.ping()).await {
+                        Ok(Ok(rtt)) => {
+                            links.note(&node, &address, rtt.as_secs_f64() * 1000.0);
+                            format!("{} ms", rtt.as_millis())
                         }
+                        Ok(Err(err)) => {
+                            // a new connection next round
+                            clients.remove(&address);
+                            format!(
+                                "failed: {}",
+                                bitty_protocol::worker_client::status_text(&err)
+                            )
+                        }
+                        Err(_) => {
+                            clients.remove(&address);
+                            format!("no answer in {} s", Self::TIMEOUT.as_secs())
+                        }
+                    };
+                    // the first measure of each worker, and every failure after one that
+                    // worked, go to the log
+                    let ok = outcome.ends_with(" ms");
+                    if logged.insert(node.clone(), ok) != Some(ok) {
+                        eprintln!("bitty: link to worker {node}: {outcome}");
                     }
                 }
             }

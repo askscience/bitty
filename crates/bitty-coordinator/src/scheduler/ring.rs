@@ -35,6 +35,20 @@ impl RingLinks {
         *known = known.min(rtt_ms);
     }
 
+    /// The pairs measured, shortest first, for a log.
+    pub fn describe(&self) -> String {
+        let mut pairs = self.pairs.iter().collect::<Vec<_>>();
+        pairs.sort_by(|a, b| a.1.total_cmp(b.1));
+        if pairs.is_empty() {
+            return "none measured yet".into();
+        }
+        pairs
+            .iter()
+            .map(|((a, b), rtt)| format!("{}-{} {rtt:.0} ms", a.0, b.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn key(a: &NodeId, b: &NodeId) -> (NodeId, NodeId) {
         if a.0 <= b.0 {
             (a.clone(), b.clone())
