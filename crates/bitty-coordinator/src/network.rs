@@ -93,6 +93,10 @@ pub struct NetworkCoordinator {
     /// When the order of the ring was last changed for shorter trips: it moves layers, so
     /// not more than once in `RING_ORDER_PAUSE`.
     ring_reordered: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// The shorter order the links ask for, and since when without a break.
+    ring_wanted: Arc<std::sync::Mutex<Option<(Vec<NodeId>, Instant)>>>,
+    /// The requests that are running: the order of the ring does not change under them.
+    requests_running: Arc<std::sync::atomic::AtomicU32>,
     /// The plan before the order of the ring was last changed, until the new one loads.
     ring_before: Arc<std::sync::Mutex<Option<Vec<(NodeId, u32, u32, Quantization)>>>>,
     /// When the leader last said why the order of the ring stays.
@@ -242,6 +246,34 @@ fn holdings_kind(holdings: &str) -> String {
 /// The ranges of the last plan, and the file they are written to.
 /// The least time between two changes of the order of the ring.
 const RING_ORDER_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// A shorter order of the ring has to stay the shortest this long before the layers move: a
+/// home line that is busy for a minute measures seconds to everybody, and the order that
+/// looked better then moved layers in the middle of a request.
+const RING_ORDER_HOLD: Duration = Duration::from_secs(10 * 60);
+
+/// `BITTY_RING_ORDER=0` on the leader leaves the order of the ring as the plan made it.
+fn ring_order_wanted() -> bool {
+    std::env::var("BITTY_RING_ORDER")
+        .map(|value| value.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Counts a request for as long as it runs.
+struct RunningRequest(Arc<std::sync::atomic::AtomicU32>);
+
+impl RunningRequest {
+    fn start(counter: &Arc<std::sync::atomic::AtomicU32>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for RunningRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The least time between two lines of the log on why the order of the ring stays.
 const RING_LOG_PAUSE: Duration = Duration::from_secs(10 * 60);
 
@@ -619,6 +651,8 @@ impl NetworkCoordinator {
             ring_reordered: Arc::default(),
             ring_logged: Arc::default(),
             ring_before: Arc::default(),
+            ring_wanted: Arc::default(),
+            requests_running: Arc::default(),
             conversations: Arc::default(),
             local_node: None,
             low_quantizations: Vec::new(),
@@ -1297,6 +1331,9 @@ impl NetworkCoordinator {
     /// layers; the ranges move, so the nodes fetch other layers, and a new epoch makes the
     /// leader prepare them. Not more than once in `RING_ORDER_PAUSE`.
     async fn order_ring_by_links(&self) {
+        if !ring_order_wanted() {
+            return;
+        }
         {
             let last = self
                 .ring_reordered
@@ -1312,6 +1349,10 @@ impl NetworkCoordinator {
         let Some((ranges, now, shortest)) =
             crate::scheduler::shorter_ring(&plan.ranges, &profiles, &links)
         else {
+            *self
+                .ring_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
             let mut logged = self
                 .ring_logged
                 .lock()
@@ -1335,6 +1376,38 @@ impl NetworkCoordinator {
             }
             return;
         };
+        // the same order has to stay the shortest for a while, and no request may be running
+        {
+            let order = ranges
+                .iter()
+                .map(|(node, _, _, _)| node.clone())
+                .collect::<Vec<_>>();
+            let mut wanted = self
+                .ring_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match wanted.as_ref() {
+                Some((seen, since)) if seen == &order => {
+                    if since.elapsed() < RING_ORDER_HOLD
+                        || self
+                            .requests_running
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            > 0
+                    {
+                        return;
+                    }
+                }
+                _ => {
+                    println!(
+                        "a shorter order of the ring is seen ({shortest:.0} ms of round trips for a pass instead of {now:.0}); it is taken if it holds for {} minutes",
+                        RING_ORDER_HOLD.as_secs() / 60
+                    );
+                    *wanted = Some((order, Instant::now()));
+                    return;
+                }
+            }
+            *wanted = None;
+        }
         if let Err(err) = self.halda().keep(&ranges, &profiles, &self.layers) {
             println!("a shorter order of the ring does not fit its machines: {err}");
             *self
@@ -1832,6 +1905,7 @@ impl NetworkCoordinator {
         }
         let mut head_micros = 0u64;
 
+        let _running = RunningRequest::start(&self.requests_running);
         let mut route = self.chain_route(&assignments).await;
         // the name the workers know the request by; it changes when the request starts again
         let mut run_id = resume

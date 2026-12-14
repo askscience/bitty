@@ -192,9 +192,16 @@ the leader is as far from a node as the leader is.
 
 With these the leader adds up the round trips of one pass (leader to the
 first node, each node to the next, the last back to the leader) for every
-order of the nodes after the first, and takes the shortest. It changes the
+order of the nodes between the first and the last, and takes the shortest.
+The first holds the layers that read the token ids and the last a stage file
+larger than its layers, so those two stay. It changes the
 order of a kept plan only when that saves at least 20% of the trips and at
-least 30 ms a pass, and not more than once in 30 minutes: each node keeps its
+least 30 ms a pass, when the same order has stayed the shortest for ten
+minutes without a break, while no request is running, and not more than once
+in 30 minutes (a home line that is busy for a minute measures seconds to
+everybody; an order taken on that moved layers in the middle of a request).
+`BITTY_RING_ORDER=0` on the leader leaves the order as the plan made it. When
+the order changes, each node keeps its
 count of layers and its quantization, but the ranges move, so nodes fetch
 other layers. The log of the leader says `the ring takes a shorter order`,
 with the trips before and after. Nothing moves while a link is not measured.
